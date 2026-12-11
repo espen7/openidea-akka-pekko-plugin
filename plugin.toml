@@ -43,3 +43,13 @@ category = "Akka & Pekko"
 id = "show-behavior-transitions"
 title = "Akka & Pekko: Navigate Behavior State Transitions"
 category = "Akka & Pekko"
+
+[[contributes.commands]]
+id = "show-message-senders"
+title = "Akka & Pekko: Find Message Send Sites"
+category = "Akka & Pekko"
+
+[[contributes.commands]]
+id = "show-message-handlers"
+title = "Akka & Pekko: Find Message Handlers"
+category = "Akka & Pekko"

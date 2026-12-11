@@ -28,6 +28,8 @@ impl Plugin for AkkaPekkoPlugin {
             navigation::CMD_SHOW_BEHAVIOR_TRANSITIONS => {
                 navigation::run_show_behavior_transitions(ctx, arg)
             }
+            navigation::CMD_SHOW_MESSAGE_SENDERS => navigation::run_show_message_senders(ctx, arg),
+            navigation::CMD_SHOW_MESSAGE_HANDLERS => navigation::run_show_message_handlers(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }

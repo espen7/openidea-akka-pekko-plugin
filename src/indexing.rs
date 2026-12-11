@@ -68,6 +68,33 @@ pub fn index_document(doc: &Document) -> Edges {
         });
     }
 
+    for st in &parsed.state_handlers {
+        let actor_name = parsed
+            .actors
+            .get(st.actor_index)
+            .map_or("", |a| a.name.as_str());
+        if !actor_name.is_empty() {
+            edges.definitions.push(Anchor {
+                key: format!("actor-state#{actor_name}#{}", st.name),
+                range: st.name_range,
+            });
+        }
+    }
+
+    for handler in &parsed.message_handlers {
+        edges.definitions.push(Anchor {
+            key: format!("msg-handler#{}", handler.message_type),
+            range: handler.type_range,
+        });
+    }
+
+    for send in &parsed.send_calls {
+        edges.definitions.push(Anchor {
+            key: format!("msg-send#{}", send.message_type),
+            range: send.range,
+        });
+    }
+
     edges
 }
 

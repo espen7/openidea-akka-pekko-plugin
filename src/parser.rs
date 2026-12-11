@@ -410,11 +410,34 @@ pub struct BehaviorTransition {
     pub line: u32,
 }
 
-/// Message send (`tell`, `!`, `ask`) with a statically recognizable message class name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendKind {
+    Tell,
+    TellNoSender,
+    Ask,
+    Bang,
+}
+
+/// Message send (`tell`, `tellNoSender`, `!`, `ask`, `?`) with a statically recognizable message type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendCall {
     pub message_type: String,
+    pub kind: SendKind,
     pub range: Range,
+    pub call_range: Range,
+    pub line: u32,
+    pub enclosing_actor_index: Option<usize>,
+    pub target_ref_hint: Option<String>,
+}
+
+/// Message handler branch inside an Actor (`receiveBuilder().match`, `instanceof`, `when is`, Scala `case`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageHandler {
+    pub actor_index: usize,
+    pub actor_name: String,
+    pub message_type: String,
+    pub type_range: Range,
+    pub line: u32,
 }
 
 /// Static / companion / object factory method returning `Props`.
@@ -482,6 +505,7 @@ pub struct ParsedFile {
     pub log_calls: Vec<LogCall>,
     pub hocon_refs: Vec<HoconCodeRef>,
     pub send_calls: Vec<SendCall>,
+    pub message_handlers: Vec<MessageHandler>,
 }
 
 pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
@@ -545,7 +569,9 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
     } else {
         Vec::new()
     };
-    let send_calls = scan_send_calls(&tokens, lang, &frameworks, &mut positions);
+    let send_calls = scan_send_calls(text, &tokens, lang, &frameworks, &actors, &mut positions);
+    let message_handlers =
+        scan_message_handlers(&tokens, lang, &actors, &state_handlers, &mut positions);
 
     ParsedFile {
         package,
@@ -566,6 +592,7 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         log_calls,
         hocon_refs,
         send_calls,
+        message_handlers,
     }
 }
 
@@ -3246,9 +3273,11 @@ fn is_config_receiver(tokens: &[Token<'_>], dot_idx: usize) -> bool {
 }
 
 fn scan_send_calls(
+    text: &str,
     tokens: &[Token<'_>],
     lang: SourceLang,
     frameworks: &DetectedFrameworks,
+    actors: &[ActorClass],
     positions: &mut Positions<'_>,
 ) -> Vec<SendCall> {
     if frameworks.is_empty() {
@@ -3256,25 +3285,54 @@ fn scan_send_calls(
     }
 
     let mut out = Vec::new();
+    let mut local_var_types: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
+
+    let enclosing_actor = |byte_start: usize, byte_end: usize| -> Option<usize> {
+        actors
+            .iter()
+            .position(|a| byte_start >= a.body_start_byte && byte_end <= a.body_end_byte)
+    };
+
     while i < tokens.len() {
-        // `.tell(new Msg(...), ...)` or `.tell(Msg(...), ...)`
+        // Track simple typed variable declarations (`val msg: MyMsg = ...` / `MyMsg msg = ...`) and constructor bindings (`val msg = MyMsg(...)`).
+        if let Some((var_name, ty_name)) = match_typed_var_decl(tokens, i, lang) {
+            upsert_local_var(&mut local_var_types, var_name, ty_name);
+        }
+
+        // `.tell(msg, sender)` or `.tellNoSender(msg)`
         if tokens[i].text == "."
-            && tokens.get(i + 1).is_some_and(|t| t.is_ident() && t.text == "tell")
+            && let Some(method_tok) = tokens.get(i + 1).filter(|t| t.is_ident() && matches!(t.text, "tell" | "tellNoSender"))
             && tokens.get(i + 2).is_some_and(|t| t.text == "(")
             && let Some(close) = matching_delimiter(tokens, i + 2, "(", ")")
         {
             let args = split_top_level_args(&tokens[i + 3..close]);
             if let Some(first_arg) = args.first()
-                && let Some((msg_type, range)) = extract_constructed_type(first_arg, lang, positions)
+                && let Some((msg_type, range)) =
+                    extract_sent_message_type(first_arg, lang, &local_var_types, positions)
             {
-                out.push(SendCall { message_type: msg_type, range });
+                let span_start = find_receiver_chain_start(tokens, i + 1);
+                let call_range = positions.range(tokens[span_start].start, tokens[close].end);
+                let kind = if method_tok.text == "tellNoSender" {
+                    SendKind::TellNoSender
+                } else {
+                    SendKind::Tell
+                };
+                out.push(SendCall {
+                    message_type: msg_type,
+                    kind,
+                    range,
+                    line: call_range.start.line,
+                    call_range,
+                    enclosing_actor_index: enclosing_actor(tokens[span_start].start, tokens[close].end),
+                    target_ref_hint: prev_receiver_ident(tokens, i + 1).map(str::to_owned),
+                });
             }
             i = close + 1;
             continue;
         }
 
-        // `Patterns.ask(ref, new Msg(...), ...)` or `ask(ref, Msg(...), ...)`
+        // `Patterns.ask(ref, msg, ...)` or `PatternsCS.ask(ref, msg, ...)` or `ask(ref, msg, ...)`
         if tokens[i].is_ident()
             && tokens[i].text == "ask"
             && tokens.get(i + 1).is_some_and(|t| t.text == "(")
@@ -3282,25 +3340,420 @@ fn scan_send_calls(
         {
             let args = split_top_level_args(&tokens[i + 2..close]);
             if let Some(msg_arg) = args.get(1)
-                && let Some((msg_type, range)) = extract_constructed_type(msg_arg, lang, positions)
+                && let Some((msg_type, range)) =
+                    extract_sent_message_type(msg_arg, lang, &local_var_types, positions)
             {
-                out.push(SendCall { message_type: msg_type, range });
+                let span_start = find_receiver_chain_start(tokens, i);
+                let call_range = positions.range(tokens[span_start].start, tokens[close].end);
+                let target_ref_hint = args
+                    .first()
+                    .and_then(|a| a.last().filter(|t| t.is_ident()).map(|t| t.clean_ident().to_owned()));
+                out.push(SendCall {
+                    message_type: msg_type,
+                    kind: SendKind::Ask,
+                    range,
+                    line: call_range.start.line,
+                    call_range,
+                    enclosing_actor_index: enclosing_actor(tokens[span_start].start, tokens[close].end),
+                    target_ref_hint,
+                });
             }
             i = close + 1;
             continue;
         }
 
-        // Scala infix `ref ! new Msg(...)` or `ref ! Msg(...)`
-        if lang == SourceLang::Scala && tokens[i].text == "!" {
-            let rhs = &tokens[i + 1..tokens.len().min(i + 8)];
-            if let Some((msg_type, range)) = extract_constructed_type(rhs, lang, positions) {
-                out.push(SendCall { message_type: msg_type, range });
+        // Scala infix `ref ! msg` or `ref ? msg`
+        if lang == SourceLang::Scala
+            && matches!(tokens[i].text, "!" | "?")
+            && i > 0
+            && (tokens[i - 1].is_ident() || matches!(tokens[i - 1].text, ")" | "]"))
+            && !tokens.get(i + 1).is_some_and(|t| matches!(t.text, "=" | "."))
+        {
+            let mut rhs_end = i + 1;
+            let mut depth = 0usize;
+            while rhs_end < tokens.len().min(i + 14) {
+                let t = tokens[rhs_end];
+                if depth == 0 && rhs_end > i + 1 {
+                    let gap = &text[tokens[rhs_end - 1].end..t.start];
+                    if gap.contains('\n') || matches!(t.text, ";" | "}" | "," | ")") {
+                        break;
+                    }
+                }
+                match t.text {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                rhs_end += 1;
+            }
+            let rhs = &tokens[i + 1..rhs_end];
+            if let Some((msg_type, range)) =
+                extract_sent_message_type(rhs, lang, &local_var_types, positions)
+            {
+                let call_range = positions.range(tokens[i - 1].start, range_end_byte_hint(rhs, tokens[i].end));
+                let kind = if tokens[i].text == "?" {
+                    SendKind::Ask
+                } else {
+                    SendKind::Bang
+                };
+                out.push(SendCall {
+                    message_type: msg_type,
+                    kind,
+                    range,
+                    line: call_range.start.line,
+                    call_range,
+                    enclosing_actor_index: enclosing_actor(tokens[i - 1].start, tokens[i].end),
+                    target_ref_hint: tokens[i - 1]
+                        .is_ident()
+                        .then(|| tokens[i - 1].clean_ident().to_owned()),
+                });
             }
         }
 
         i += 1;
     }
     out
+}
+
+fn range_end_byte_hint(rhs: &[Token<'_>], fallback: usize) -> usize {
+    if rhs.first().is_some_and(|t| t.text == "new") {
+        if let Some(open) = rhs.iter().position(|t| t.text == "(")
+            && let Some(close) = matching_delimiter(rhs, open, "(", ")")
+        {
+            return rhs[close].end;
+        }
+        return rhs.get(1).map_or(fallback, |t| t.end);
+    }
+    if rhs.get(1).is_some_and(|t| t.text == "(")
+        && let Some(close) = matching_delimiter(rhs, 1, "(", ")")
+    {
+        return rhs[close].end;
+    }
+    rhs.first().map_or(fallback, |t| t.end)
+}
+
+fn match_typed_var_decl(
+    tokens: &[Token<'_>],
+    idx: usize,
+    lang: SourceLang,
+) -> Option<(String, String)> {
+    match lang {
+        SourceLang::Kotlin | SourceLang::Scala => {
+            if tokens[idx].is_ident()
+                && matches!(tokens[idx].text, "val" | "var")
+                && let Some(name_tok) = tokens.get(idx + 1).filter(|t| t.is_ident())
+            {
+                if tokens.get(idx + 2).map(|t| t.text) == Some(":")
+                    && let Some(ty_tok) = tokens.get(idx + 3).filter(|t| t.is_ident())
+                    && is_upper_type_name(ty_tok.clean_ident())
+                    && !is_ignored_message_type(ty_tok.clean_ident())
+                {
+                    return Some((name_tok.clean_ident().to_owned(), ty_tok.clean_ident().to_owned()));
+                }
+                if tokens.get(idx + 2).map(|t| t.text) == Some("=")
+                    && let Some(ty_tok) = tokens.get(idx + 3).filter(|t| t.is_ident())
+                    && tokens.get(idx + 4).map(|t| t.text) == Some("(")
+                    && is_upper_type_name(ty_tok.clean_ident())
+                    && !is_ignored_message_type(ty_tok.clean_ident())
+                {
+                    return Some((name_tok.clean_ident().to_owned(), ty_tok.clean_ident().to_owned()));
+                }
+            }
+        }
+        SourceLang::Java => {
+            if tokens[idx].is_ident()
+                && is_upper_type_name(tokens[idx].clean_ident())
+                && !is_ignored_message_type(tokens[idx].clean_ident())
+                && let Some(name_tok) = tokens.get(idx + 1).filter(|t| t.is_ident())
+                && tokens.get(idx + 2).map(|t| t.text) == Some("=")
+            {
+                return Some((name_tok.clean_ident().to_owned(), tokens[idx].clean_ident().to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn extract_sent_message_type(
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    local_var_types: &[(String, String)],
+    positions: &mut Positions<'_>,
+) -> Option<(String, Range)> {
+    if let Some((ty, range)) = extract_constructed_type(tokens, lang, positions) {
+        return (!is_ignored_message_type(&ty)).then_some((ty, range));
+    }
+    // `Outer.Msg.INSTANCE` or `Outer.Msg` or singleton `ChannelKeepAliveTell`
+    if tokens.len() == 1 && tokens[0].is_ident() {
+        let name = tokens[0].clean_ident();
+        if is_upper_type_name(name) && !is_ignored_message_type(name) {
+            return Some((name.to_owned(), positions.range(tokens[0].start, tokens[0].end)));
+        }
+        if let Some((_, ty)) = local_var_types.iter().rev().find(|(v, _)| v == name) {
+            return Some((ty.clone(), positions.range(tokens[0].start, tokens[0].end)));
+        }
+    }
+    // `Msg.INSTANCE` / `Msg.getInstance()` / `Outer.Msg`
+    if tokens.len() >= 3
+        && tokens[0].is_ident()
+        && tokens[1].text == "."
+        && tokens[2].is_ident()
+    {
+        if matches!(tokens[2].text, "INSTANCE" | "getInstance")
+            && is_upper_type_name(tokens[0].clean_ident())
+            && !is_ignored_message_type(tokens[0].clean_ident())
+        {
+            return Some((
+                tokens[0].clean_ident().to_owned(),
+                positions.range(tokens[0].start, tokens[0].end),
+            ));
+        }
+        // `Msg.create(...)`
+        if tokens[2].text == "create"
+            && tokens.get(3).map(|t| t.text) == Some("(")
+            && is_upper_type_name(tokens[0].clean_ident())
+            && !is_ignored_message_type(tokens[0].clean_ident())
+        {
+            return Some((
+                tokens[0].clean_ident().to_owned(),
+                positions.range(tokens[0].start, tokens[0].end),
+            ));
+        }
+    }
+    None
+}
+
+fn scan_message_handlers(
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    actors: &[ActorClass],
+    state_handlers: &[StateHandlerMethod],
+    positions: &mut Positions<'_>,
+) -> Vec<MessageHandler> {
+    let mut out = Vec::new();
+
+    for (actor_idx, actor) in actors.iter().enumerate() {
+        let start_tok = tokens.partition_point(|t| t.start < actor.body_start_byte);
+        let end_tok = tokens.partition_point(|t| t.end <= actor.body_end_byte);
+        if start_tok >= end_tok {
+            continue;
+        }
+        let body = &tokens[start_tok..end_tok];
+        let actor_states: Vec<(usize, usize)> = state_handlers
+            .iter()
+            .filter(|s| s.actor_index == actor_idx)
+            .map(|s| (s.body_start_byte, s.body_end_byte))
+            .collect();
+
+        let mut scope_stack: Vec<BraceScope> = Vec::new();
+        let mut msg_handler_depth = 0usize;
+        let mut pending_brace_scope: Option<BraceScope> = None;
+
+        let mut i = 0usize;
+        while i < body.len() {
+            let tok = body[i];
+            let in_state_handler = actor_states
+                .iter()
+                .any(|&(s, e)| tok.start >= s && tok.end <= e);
+
+            if tok.text == "{" {
+                let kind = pending_brace_scope.take().unwrap_or(BraceScope::Neutral);
+                if kind == BraceScope::MessageHandler {
+                    msg_handler_depth += 1;
+                }
+                scope_stack.push(kind);
+                i += 1;
+                continue;
+            }
+            if tok.text == "}" {
+                if let Some(BraceScope::MessageHandler) = scope_stack.pop() {
+                    msg_handler_depth = msg_handler_depth.saturating_sub(1);
+                }
+                i += 1;
+                continue;
+            }
+            if tok.text == ";" {
+                pending_brace_scope = None;
+            }
+            if tok.is_ident() && MESSAGE_HANDLER_METHODS.contains(&tok.text) && is_method_declaration(body, i, lang) {
+                pending_brace_scope = Some(BraceScope::MessageHandler);
+            }
+
+            // 1. `receiveBuilder().match(Msg.class, ...)` / `.match(Msg::class.java, ...)` / `.matchEquals(MsgObj, ...)`
+            if tok.text == "."
+                && let Some(method) = body.get(i + 1).filter(|t| t.is_ident() && matches!(t.text, "match" | "matchEquals"))
+                && body.get(i + 2).is_some_and(|t| t.text == "(")
+                && let Some(close) = matching_delimiter(body, i + 2, "(", ")")
+            {
+                let args = split_top_level_args(&body[i + 3..close]);
+                if let Some(first_arg) = args.first() {
+                    let matched = if method.text == "match" {
+                        extract_class_literal(first_arg, positions)
+                    } else {
+                        extract_singleton_ident(first_arg, positions)
+                    };
+                    if let (Some(msg_type), Some(type_range)) = matched
+                        && !is_ignored_message_type(&msg_type)
+                    {
+                        push_handler_unique(&mut out, actor_idx, &actor.name, msg_type, type_range);
+                    }
+                }
+            }
+
+            // 2. Java `if (msg instanceof Msg)` inside message/state handler
+            if lang == SourceLang::Java
+                && (msg_handler_depth > 0 || in_state_handler)
+                && tok.is_ident()
+                && tok.text == "instanceof"
+                && let Some(ty_tok) = body.get(i + 1).filter(|t| t.is_ident())
+            {
+                let msg_type = ty_tok.clean_ident();
+                if is_upper_type_name(msg_type) && !is_ignored_message_type(msg_type) {
+                    let type_range = positions.range(ty_tok.start, ty_tok.end);
+                    push_handler_unique(&mut out, actor_idx, &actor.name, msg_type.to_owned(), type_range);
+                }
+            }
+
+            // 3. Kotlin `when (msg) { is Msg -> ... }` inside message/state handler
+            if lang == SourceLang::Kotlin
+                && (msg_handler_depth > 0 || in_state_handler)
+                && tok.is_ident()
+                && tok.text == "is"
+                && let Some(ty_tok) = body.get(i + 1).filter(|t| t.is_ident())
+                && is_upper_type_name(ty_tok.clean_ident())
+                && !is_ignored_message_type(ty_tok.clean_ident())
+            {
+                let type_range = positions.range(ty_tok.start, ty_tok.end);
+                push_handler_unique(
+                    &mut out,
+                    actor_idx,
+                    &actor.name,
+                    ty_tok.clean_ident().to_owned(),
+                    type_range,
+                );
+            }
+
+            // 4. Scala `case m: Msg =>` / `case Msg(...) =>` / `case Msg =>` inside message/state handler
+            if lang == SourceLang::Scala
+                && (msg_handler_depth > 0 || in_state_handler)
+                && tok.is_ident()
+                && tok.text == "case"
+                && let Some(arrow_rel) = (i + 1..body.len().min(i + 24)).find(|&k| {
+                    body[k].text == "if"
+                        || (body[k].text == "=" && body.get(k + 1).is_some_and(|n| n.text == ">"))
+                })
+            {
+                let pat = &body[i + 1..arrow_rel];
+                if let Some((msg_type, type_range)) = extract_scala_case_type(pat, positions)
+                    && !is_ignored_message_type(&msg_type)
+                {
+                    push_handler_unique(&mut out, actor_idx, &actor.name, msg_type, type_range);
+                }
+            }
+
+            i += 1;
+        }
+    }
+
+    out
+}
+
+fn push_handler_unique(
+    out: &mut Vec<MessageHandler>,
+    actor_index: usize,
+    actor_name: &str,
+    message_type: String,
+    type_range: Range,
+) {
+    let line = type_range.start.line;
+    if !out.iter().any(|h| {
+        h.actor_index == actor_index && h.message_type == message_type && h.line == line
+    }) {
+        out.push(MessageHandler {
+            actor_index,
+            actor_name: actor_name.to_owned(),
+            message_type,
+            type_range,
+            line,
+        });
+    }
+}
+
+fn extract_singleton_ident(
+    tokens: &[Token<'_>],
+    positions: &mut Positions<'_>,
+) -> (Option<String>, Option<Range>) {
+    if tokens.len() == 1 && tokens[0].is_ident() && is_upper_type_name(tokens[0].clean_ident()) {
+        return (
+            Some(tokens[0].clean_ident().to_owned()),
+            Some(positions.range(tokens[0].start, tokens[0].end)),
+        );
+    }
+    if tokens.len() == 3
+        && tokens[0].is_ident()
+        && tokens[1].text == "."
+        && tokens[2].text == "INSTANCE"
+        && is_upper_type_name(tokens[0].clean_ident())
+    {
+        return (
+            Some(tokens[0].clean_ident().to_owned()),
+            Some(positions.range(tokens[0].start, tokens[0].end)),
+        );
+    }
+    (None, None)
+}
+
+fn extract_scala_case_type(
+    pat: &[Token<'_>],
+    positions: &mut Positions<'_>,
+) -> Option<(String, Range)> {
+    // `case m: Msg` or `case _: Msg`
+    if let Some(colon) = pat.iter().position(|t| t.text == ":")
+        && let Some(ty_tok) = pat.get(colon + 1).filter(|t| t.is_ident())
+        && is_upper_type_name(ty_tok.clean_ident())
+    {
+        return Some((
+            ty_tok.clean_ident().to_owned(),
+            positions.range(ty_tok.start, ty_tok.end),
+        ));
+    }
+    // `case Msg(...)` or `case Msg`
+    if let Some(head) = pat.first().filter(|t| t.is_ident())
+        && is_upper_type_name(head.clean_ident())
+    {
+        return Some((
+            head.clean_ident().to_owned(),
+            positions.range(head.start, head.end),
+        ));
+    }
+    None
+}
+
+fn is_ignored_message_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Props"
+            | "Future"
+            | "ActorRef"
+            | "PoisonPill"
+            | "Kill"
+            | "Identify"
+            | "ReceiveTimeout"
+            | "Terminated"
+            | "Status"
+            | "String"
+            | "Integer"
+            | "Int"
+            | "Long"
+            | "Double"
+            | "Float"
+            | "Boolean"
+            | "Object"
+            | "Any"
+            | "Unit"
+            | "Throwable"
+            | "Exception"
+    )
 }
 
 fn extract_constructed_type(
@@ -3600,5 +4053,59 @@ class SessionActor : AbstractActor() {
         // Blocking call inside `authenticated()` state handler is detected!
         assert_eq!(parsed.blocking_calls.len(), 1);
         assert_eq!(parsed.blocking_calls[0].api_name, "Thread.sleep");
+    }
+
+    #[test]
+    fn parses_message_sends_and_handlers_across_languages() {
+        let kt_src = r#"package com.acme
+import org.apache.pekko.actor.{AbstractActor, ActorRef}
+import org.apache.pekko.pattern.Patterns
+
+object KeepAlive
+data class PlaceOrder(val id: String)
+
+class OrderActor(val audit: ActorRef) : AbstractActor() {
+    override fun createReceive(): Receive = receiveBuilder()
+        .match(PlaceOrder::class.java) { cmd ->
+            val evt = OrderPlaced(cmd.id)
+            audit.tellNoSender(evt)
+            Patterns.ask(audit, KeepAlive, 1000)
+        }
+        .matchEquals(KeepAlive) { }
+        .build()
+}
+"#;
+        let kt = parse_source(kt_src, SourceLang::Kotlin);
+        assert_eq!(kt.message_handlers.len(), 2);
+        assert_eq!(kt.message_handlers[0].message_type, "PlaceOrder");
+        assert_eq!(kt.message_handlers[1].message_type, "KeepAlive");
+        assert_eq!(kt.send_calls.len(), 2);
+        assert_eq!(kt.send_calls[0].message_type, "OrderPlaced");
+        assert_eq!(kt.send_calls[0].kind, SendKind::TellNoSender);
+        assert_eq!(kt.send_calls[1].message_type, "KeepAlive");
+        assert_eq!(kt.send_calls[1].kind, SendKind::Ask);
+
+        let scala_src = r#"package com.acme
+import akka.actor.{Actor, ActorRef}
+
+case class Ping(n: Int)
+case object Pong
+
+class PingActor(peer: ActorRef) extends Actor {
+  override def receive: Receive = {
+    case p: Ping => peer ! Pong
+    case Pong => peer ? Ping(1)
+  }
+}
+"#;
+        let sc = parse_source(scala_src, SourceLang::Scala);
+        assert_eq!(sc.message_handlers.len(), 2);
+        assert_eq!(sc.message_handlers[0].message_type, "Ping");
+        assert_eq!(sc.message_handlers[1].message_type, "Pong");
+        assert_eq!(sc.send_calls.len(), 2);
+        assert_eq!(sc.send_calls[0].message_type, "Pong");
+        assert_eq!(sc.send_calls[0].kind, SendKind::Bang);
+        assert_eq!(sc.send_calls[1].message_type, "Ping");
+        assert_eq!(sc.send_calls[1].kind, SendKind::Ask);
     }
 }

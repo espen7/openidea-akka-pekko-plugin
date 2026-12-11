@@ -996,3 +996,115 @@ object Caller {
     assert_eq!(active_editor.path(), worker_path);
     assert_eq!(active_editor.selections().unwrap()[0].start.line, 16);
 }
+
+#[test]
+fn cross_file_message_flow_bidirectional_gutter_and_indexing() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let gateway_path = "/proj/src/main/java/com/acme/Gateway.java";
+    let gateway_src = r#"package com.acme;
+import akka.actor.ActorRef;
+import akka.pattern.Patterns;
+
+public class Gateway {
+    public void submit(ActorRef orderActor) {
+        orderActor.tell(new PlaceOrder("42"), ActorRef.noSender());
+    }
+}
+"#;
+
+    let order_path = "/proj/src/main/kotlin/com/acme/OrderActor.kt";
+    let order_src = r#"package com.acme
+
+import akka.actor.AbstractActor
+
+class OrderActor : AbstractActor() {
+    override fun createReceive(): Receive = receiveBuilder()
+        .match(PlaceOrder::class.java) { _ -> }
+        .build()
+}
+"#;
+
+    host.add_file(gateway_path, gateway_src);
+    host.add_file(order_path, order_src);
+    host.on_search(move |query, _limit| {
+        assert_eq!(query.pattern, "PlaceOrder");
+        Ok(openidea_plugin::TextSearch {
+            matches: vec![
+                openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: gateway_path.into(),
+                        range: Range::new(Position::new(6, 28), Position::new(6, 38)),
+                    },
+                    line: "        orderActor.tell(new PlaceOrder(\"42\"), ActorRef.noSender());".into(),
+                },
+                openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: order_path.into(),
+                        range: Range::new(Position::new(6, 15), Position::new(6, 25)),
+                    },
+                    line: "        .match(PlaceOrder::class.java) { _ -> }".into(),
+                },
+            ],
+            limit_hit: false,
+        })
+    });
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. Send site gutter action -> jumps to OrderActor handler.
+    let gateway_markers = plugin.gutter_actions(&FeatureDocument {
+        path: gateway_path.into(),
+        language: "java".into(),
+        version: 1,
+        text: gateway_src.into(),
+    });
+    let send_marker = gateway_markers
+        .iter()
+        .find(|m| m.tooltip.contains("Sends `PlaceOrder`"))
+        .expect("send gutter");
+    plugin
+        .run_command(
+            &send_marker.command,
+            &host.invocation(),
+            send_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), order_path);
+
+    // 2. Handler site gutter action -> jumps back to Gateway send site.
+    let order_markers = plugin.gutter_actions(&FeatureDocument {
+        path: order_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: order_src.into(),
+    });
+    let handler_marker = order_markers
+        .iter()
+        .find(|m| m.tooltip.contains("Handles `PlaceOrder`"))
+        .expect("handler gutter");
+    plugin
+        .run_command(
+            &handler_marker.command,
+            &host.invocation(),
+            handler_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), gateway_path);
+
+    // 3. DocumentIndexer publishes `msg-send#PlaceOrder` and `msg-handler#PlaceOrder`.
+    let gw_edges = plugin.index(&IndexDocument {
+        path: gateway_path.into(),
+        text: gateway_src.into(),
+        symbols: vec![],
+    });
+    assert!(gw_edges.definitions.iter().any(|a| a.key == "msg-send#PlaceOrder"));
+
+    let ord_edges = plugin.index(&IndexDocument {
+        path: order_path.into(),
+        text: order_src.into(),
+        symbols: vec![],
+    });
+    assert!(ord_edges.definitions.iter().any(|a| a.key == "msg-handler#PlaceOrder"));
+}

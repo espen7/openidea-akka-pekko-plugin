@@ -11,6 +11,8 @@ use openidea_plugin::{
 pub const CMD_SHOW_SPAWN_SITES: &str = "show-spawn-sites";
 pub const CMD_SHOW_HOCON_USAGES: &str = "show-hocon-usages";
 pub const CMD_SHOW_BEHAVIOR_TRANSITIONS: &str = "show-behavior-transitions";
+pub const CMD_SHOW_MESSAGE_SENDERS: &str = "show-message-senders";
+pub const CMD_SHOW_MESSAGE_HANDLERS: &str = "show-message-handlers";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnSite {
@@ -78,6 +80,44 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                     "{}|{}|to-state|{}|{}",
                     doc.path, tr.line, actor_name, target
                 )),
+            });
+        }
+    }
+
+    for handler in &parsed.message_handlers {
+        let arg = format!("{}|{}|{}", doc.path, handler.line, handler.message_type);
+        if !actions
+            .iter()
+            .any(|a| a.line == handler.line && a.command == CMD_SHOW_MESSAGE_SENDERS && a.argument.as_deref() == Some(&arg))
+        {
+            actions.push(GutterAction {
+                line: handler.line,
+                icon: Some("icons/actor.svg".to_owned()),
+                tooltip: format!(
+                    "Handles `{}` — Click to find tell/ask send sites",
+                    handler.message_type
+                ),
+                command: CMD_SHOW_MESSAGE_SENDERS.to_owned(),
+                argument: Some(arg),
+            });
+        }
+    }
+
+    for send in &parsed.send_calls {
+        let arg = format!("{}|{}|{}", doc.path, send.line, send.message_type);
+        if !actions
+            .iter()
+            .any(|a| a.line == send.line && a.command == CMD_SHOW_MESSAGE_HANDLERS && a.argument.as_deref() == Some(&arg))
+        {
+            actions.push(GutterAction {
+                line: send.line,
+                icon: Some("icons/actor.svg".to_owned()),
+                tooltip: format!(
+                    "Sends `{}` — Click to find Actor handlers",
+                    send.message_type
+                ),
+                command: CMD_SHOW_MESSAGE_HANDLERS.to_owned(),
+                argument: Some(arg),
             });
         }
     }
@@ -574,6 +614,158 @@ pub fn run_show_behavior_transitions(ctx: &Invocation, arg: Option<&str>) -> Res
         &format!("No `become({state_name})` transitions found"),
         &sites,
     )
+}
+
+pub fn run_show_message_senders(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let raw = arg.ok_or("missing message target")?;
+    let mut parts = raw.splitn(3, '|');
+    let source_path = parts.next().ok_or("invalid argument")?.to_owned();
+    let anchor_line = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let msg_type = parts.next().ok_or("missing message type")?;
+
+    let project = ctx
+        .project()
+        .or_else(|| project_of(&source_path))
+        .ok_or("no project is open for this file")?;
+
+    let sites = find_message_send_sites(&project, msg_type)?;
+    open_or_pick_sites(
+        &project,
+        &source_path,
+        anchor_line,
+        &format!("Send sites for `{msg_type}`"),
+        &format!("No tell/ask send sites found for `{msg_type}`"),
+        &sites,
+    )
+}
+
+pub fn run_show_message_handlers(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let raw = arg.ok_or("missing message target")?;
+    let mut parts = raw.splitn(3, '|');
+    let source_path = parts.next().ok_or("invalid argument")?.to_owned();
+    let anchor_line = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let msg_type = parts.next().ok_or("missing message type")?;
+
+    let project = ctx
+        .project()
+        .or_else(|| project_of(&source_path))
+        .ok_or("no project is open for this file")?;
+
+    let sites = find_message_handler_sites(&project, msg_type)?;
+    open_or_pick_sites(
+        &project,
+        &source_path,
+        anchor_line,
+        &format!("Actors handling `{msg_type}`"),
+        &format!("No Actor handlers found for `{msg_type}`"),
+        &sites,
+    )
+}
+
+pub fn find_message_send_sites(project: &Project, msg_type: &str) -> Result<Vec<SpawnSite>, Error> {
+    let query = TextQuery {
+        pattern: msg_type.to_owned(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: true,
+        include: vec![
+            "**/*.java".into(),
+            "**/*.kt".into(),
+            "**/*.kts".into(),
+            "**/*.scala".into(),
+        ],
+        exclude: vec![],
+    };
+    let search = project.search_text(&query, 200)?;
+    let mut seen_files = Vec::new();
+    for m in search.matches {
+        if !seen_files.contains(&m.location.path) {
+            seen_files.push(m.location.path);
+        }
+    }
+
+    let mut sites = Vec::new();
+    for path in seen_files {
+        let Ok(text) = project.read_file(&path) else {
+            continue;
+        };
+        if !(text.contains("tell") || text.contains("ask") || text.contains('!') || text.contains('?')) {
+            continue;
+        }
+        let Some(lang) = SourceLang::from_path(&path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        let lines: Vec<&str> = text.lines().collect();
+        for s in parsed.send_calls {
+            if s.message_type == msg_type {
+                let preview = lines.get(s.line as usize).map_or("", |l| l.trim()).to_owned();
+                if !sites
+                    .iter()
+                    .any(|existing: &SpawnSite| existing.path == path && existing.range.start.line == s.line)
+                {
+                    sites.push(SpawnSite {
+                        path: path.clone(),
+                        range: s.call_range,
+                        preview,
+                    });
+                }
+            }
+        }
+    }
+    Ok(sites)
+}
+
+pub fn find_message_handler_sites(project: &Project, msg_type: &str) -> Result<Vec<SpawnSite>, Error> {
+    let query = TextQuery {
+        pattern: msg_type.to_owned(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: true,
+        include: vec![
+            "**/*.java".into(),
+            "**/*.kt".into(),
+            "**/*.kts".into(),
+            "**/*.scala".into(),
+        ],
+        exclude: vec![],
+    };
+    let search = project.search_text(&query, 200)?;
+    let mut seen_files = Vec::new();
+    for m in search.matches {
+        if !seen_files.contains(&m.location.path) {
+            seen_files.push(m.location.path);
+        }
+    }
+
+    let mut sites = Vec::new();
+    for path in seen_files {
+        let Ok(text) = project.read_file(&path) else {
+            continue;
+        };
+        let Some(lang) = SourceLang::from_path(&path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        let lines: Vec<&str> = text.lines().collect();
+        for h in parsed.message_handlers {
+            if h.message_type == msg_type {
+                let line_text = lines.get(h.line as usize).map_or("", |l| l.trim());
+                let preview = format!("{} — {}", h.actor_name, line_text);
+                if !sites
+                    .iter()
+                    .any(|existing: &SpawnSite| existing.path == path && existing.range.start.line == h.line)
+                {
+                    sites.push(SpawnSite {
+                        path: path.clone(),
+                        range: h.type_range,
+                        preview,
+                    });
+                }
+            }
+        }
+    }
+    Ok(sites)
 }
 
 pub fn find_helper_arg_kind(
