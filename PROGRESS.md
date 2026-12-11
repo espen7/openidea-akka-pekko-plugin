@@ -1,0 +1,31 @@
+# Develop Progress Log (`v0.2.0`)
+
+Branch: `develop` (branched from `master` at `v0.1.0`)
+
+## Checklist
+
+- [x] **Plugin Branding**: Download Akka SVG (`icons/plugin.svg`) & declare `icon = "icons/plugin.svg"` in `plugin.toml`.
+- [ ] **Phase 1 — Factory-Method Spawn Tracking & Cluster Sharding**:
+  - [ ] Parse `Props` factory methods (`static Props props(...)`, Kotlin `companion object`, Scala `object`)
+  - [ ] Parse `actorOf(...)` (`context` / `getContext()` / `system` / `actorSystem`) & `ClusterSharding.start` / `startProxy` / `shardRegion`
+  - [ ] Update `find_spawn_sites`, `compute_definitions` (`Xxx.props(...)`), and `DocumentIndexer`
+  - [ ] Tests & commit
+- [ ] **Phase 2 — Custom `props(...)` Helper & `become(...)` Navigation**:
+  - [ ] HOCON mailbox index (`mailboxes`) & `.withMailbox(...)` (`HoconRefKind::Mailbox`)
+  - [ ] Custom `props(...)` helper parameter mapping (positional & named args, default values) -> HOCON completion, `⌘B`, diagnostics
+  - [ ] Parse `become(...)` / `unbecome()` & `StateHandlerMethod` (`Receive` methods/vals)
+  - [ ] `become` `⌘B` navigation, `show-behavior-transitions` gutter/command, and diagnostics inside state handlers
+  - [ ] Tests & commit
+- [ ] **Phase 3 — Cross-File Message Flow (M3)**:
+  - [ ] Enrich `SendCall` (`tell`, `tellNoSender`, `ask`, `!`, `?`, singleton messages, `target_ref_hint` / `shardRegion`)
+  - [ ] Parse `MessageHandler` (`receiveBuilder().match`/`matchEquals`, `instanceof`, Kotlin `when is`, Scala `case`)
+  - [ ] Bidirectional Gutter icons + `show-message-senders` / `show-message-handlers` + `DocumentIndexer` anchors
+  - [ ] Tests & commit
+- [ ] **Phase 4 — Actor Overview Tool Window (M3) & Release Prep**:
+  - [ ] Implement `src/overview.rs` (`ActorOverviewCache`, `Views` tree with `Actor Hierarchy` / `Cluster Sharding` / `Standalone Actors`, `Flat` mode, `Refresh`, jump-to-location)
+  - [ ] Register `[[contributes.views]]` (`location = "right"`) & `open-actor-overview` command
+  - [ ] Bump version to `0.2.0`, update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
+  - [ ] Final tests & commit
+
+## Notes
+- Last updated: 2026-12-11
