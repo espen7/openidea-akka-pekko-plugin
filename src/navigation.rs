@@ -1,7 +1,7 @@
 //! Gutter navigation, Code <-> HOCON Go to Definition, and cross-file usage queries.
 
 use crate::hocon::{HoconCache, is_hocon_document, parse_hocon};
-use crate::parser::{SourceLang, parse_source};
+use crate::parser::{HoconRefKind, PropsHelperArg, SourceLang, parse_source};
 use openidea_plugin::language_features::{Document as FeatureDocument, GutterAction};
 use openidea_plugin::providers::Document;
 use openidea_plugin::{
@@ -10,6 +10,7 @@ use openidea_plugin::{
 
 pub const CMD_SHOW_SPAWN_SITES: &str = "show-spawn-sites";
 pub const CMD_SHOW_HOCON_USAGES: &str = "show-hocon-usages";
+pub const CMD_SHOW_BEHAVIOR_TRANSITIONS: &str = "show-behavior-transitions";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnSite {
@@ -28,9 +29,9 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         return Vec::new();
     };
     let parsed = parse_source(&doc.text, lang);
-    parsed
+    let mut actions: Vec<GutterAction> = parsed
         .actors
-        .into_iter()
+        .iter()
         .map(|actor| GutterAction {
             line: actor.header_line,
             icon: Some(actor.kind.marker_icon().to_owned()),
@@ -43,7 +44,45 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
             command: CMD_SHOW_SPAWN_SITES.to_owned(),
             argument: Some(format!("{}|{}|{}|{}", doc.path, actor.header_line, actor.name, actor.fqn)),
         })
-        .collect()
+        .collect();
+
+    for st in &parsed.state_handlers {
+        let actor_name = parsed
+            .actors
+            .get(st.actor_index)
+            .map_or("", |a| a.name.as_str());
+        actions.push(GutterAction {
+            line: st.name_range.start.line,
+            icon: Some("icons/actor.svg".to_owned()),
+            tooltip: format!("Actor state `{}` — Click to find become() callers", st.name),
+            command: CMD_SHOW_BEHAVIOR_TRANSITIONS.to_owned(),
+            argument: Some(format!(
+                "{}|{}|to-callers|{}|{}",
+                doc.path, st.name_range.start.line, actor_name, st.name
+            )),
+        });
+    }
+
+    for tr in &parsed.behavior_transitions {
+        if let Some(target) = &tr.target_state_name {
+            let actor_name = parsed
+                .actors
+                .get(tr.actor_index)
+                .map_or("", |a| a.name.as_str());
+            actions.push(GutterAction {
+                line: tr.line,
+                icon: Some("icons/actor.svg".to_owned()),
+                tooltip: format!("Transition `become({target})` — Click to jump to state handler"),
+                command: CMD_SHOW_BEHAVIOR_TRANSITIONS.to_owned(),
+                argument: Some(format!(
+                    "{}|{}|to-state|{}|{}",
+                    doc.path, tr.line, actor_name, target
+                )),
+            });
+        }
+    }
+
+    actions
 }
 
 fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
@@ -59,6 +98,17 @@ fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 command: CMD_SHOW_HOCON_USAGES.to_owned(),
                 argument: Some(format!(
                     "{}|{}|dispatcher|{}",
+                    doc.path, entry.key_range.start.line, entry.leaf_key
+                )),
+            });
+        } else if entry.looks_like_mailbox {
+            actions.push(GutterAction {
+                line: entry.key_range.start.line,
+                icon: Some("icons/actor.svg".to_owned()),
+                tooltip: format!("Mailbox `{}` — Click to find code usages", entry.leaf_key),
+                command: CMD_SHOW_HOCON_USAGES.to_owned(),
+                argument: Some(format!(
+                    "{}|{}|mailbox|{}",
                     doc.path, entry.key_range.start.line, entry.leaf_key
                 )),
             });
@@ -96,7 +146,7 @@ pub fn compute_definitions(
     };
     let parsed = parse_source(&doc.text, lang);
 
-    // 1. Code -> HOCON key navigation (`withDispatcher("...")` or `withDispatcher(CONST)`).
+    // 1. Code -> HOCON key navigation (`withDispatcher`, `withMailbox`, custom `props(...)` helpers).
     if let Some(href) = parsed.hocon_refs.iter().find(|r| contains_pos(r.range, at))
         && let Some(project) = project_of(&doc.path)
         && let Some(index) = hocon_cache.get_or_refresh(&project)
@@ -114,6 +164,64 @@ pub fn compute_definitions(
                 .into_iter()
                 .map(|(path, range)| Location { path, range })
                 .collect();
+        }
+        return Vec::new();
+    }
+
+    // 1b. Cross-file custom `props(...)` helper argument -> HOCON key navigation.
+    if let Some((call, arg)) = parsed.props_helper_calls.iter().find_map(|c| {
+        c.args
+            .iter()
+            .find(|a| contains_pos(a.range, at))
+            .map(|a| (c, a))
+    }) && let Some(project) = project_of(&doc.path)
+        && find_helper_arg_kind(&project, &call.receiver_name, &call.method_name, arg).is_some()
+        && let Some(index) = hocon_cache.get_or_refresh(&project)
+    {
+        let resolved_key = if !arg.key.is_empty() {
+            Some(arg.key.clone())
+        } else if let Some(const_name) = &arg.const_name {
+            resolve_constant_value(&project, const_name)
+        } else {
+            None
+        };
+        if let Some(key) = resolved_key {
+            return index
+                .find_key_locations(&key)
+                .into_iter()
+                .map(|(path, range)| Location { path, range })
+                .collect();
+        }
+        return Vec::new();
+    }
+
+    // 1c. `context.become(state)` -> StateHandlerMethod navigation.
+    if let Some(tr) = parsed
+        .behavior_transitions
+        .iter()
+        .find(|t| t.target_range.is_some_and(|r| contains_pos(r, at)))
+        && let Some(target_state) = &tr.target_state_name
+    {
+        let same_actor: Vec<Location> = parsed
+            .state_handlers
+            .iter()
+            .filter(|s| s.actor_index == tr.actor_index && s.name == *target_state)
+            .map(|s| Location { path: doc.path.clone(), range: s.name_range })
+            .collect();
+        if !same_actor.is_empty() {
+            return same_actor;
+        }
+        let any_local: Vec<Location> = parsed
+            .state_handlers
+            .iter()
+            .filter(|s| s.name == *target_state)
+            .map(|s| Location { path: doc.path.clone(), range: s.name_range })
+            .collect();
+        if !any_local.is_empty() {
+            return any_local;
+        }
+        if let Some(project) = project_of(&doc.path) {
+            return find_state_handler_in_project(&project, target_state);
         }
         return Vec::new();
     }
@@ -204,8 +312,12 @@ fn compute_hocon_definitions(
         return find_type_definitions(&project, &cref.simple_name, false);
     }
 
-    // HOCON -> HOCON (`deployment { ... dispatcher = my-io-dispatcher }`).
-    if let Some(dref) = parsed.dispatcher_refs.iter().find(|d| contains_pos(d.range, at))
+    // HOCON -> HOCON (`deployment { ... dispatcher = my-io-dispatcher / mailbox = custom-mailbox }`).
+    if let Some(dref) = parsed
+        .dispatcher_refs
+        .iter()
+        .chain(parsed.mailbox_refs.iter())
+        .find(|d| contains_pos(d.range, at))
         && let Some(index) = hocon_cache.get_or_refresh(&project)
     {
         return index
@@ -296,9 +408,9 @@ pub fn run_show_hocon_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Opti
         });
     }
 
-    // If a dispatcher/config string is bound to a constant (`const val DISP = "..."`),
+    // If a dispatcher/mailbox string is bound to a constant (`const val DISP = "..."`),
     // also search for code sites referencing that constant identifier.
-    if kind == "dispatcher" {
+    if matches!(kind.as_str(), "dispatcher" | "mailbox") {
         for path in &matched_files {
             let Ok(text) = project.read_file(path) else {
                 continue;
@@ -355,7 +467,188 @@ pub fn run_show_hocon_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Opti
     )
 }
 
-fn resolve_constant_value(project: &Project, const_name: &str) -> Option<String> {
+pub fn run_show_behavior_transitions(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let raw = arg.ok_or("missing behavior transition target")?;
+    let mut parts = raw.splitn(5, '|');
+    let source_path = parts.next().ok_or("invalid argument")?.to_owned();
+    let anchor_line = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let mode = parts.next().ok_or("missing mode")?;
+    let actor_name = parts.next().unwrap_or("");
+    let state_name = parts.next().ok_or("missing state name")?;
+
+    let project = ctx
+        .project()
+        .or_else(|| project_of(&source_path))
+        .ok_or("no project is open for this file")?;
+
+    let text = project.read_file(&source_path)?;
+    let lang = SourceLang::from_path(&source_path).ok_or("unsupported source language")?;
+    let parsed = parse_source(&text, lang);
+    let lines: Vec<&str> = text.lines().collect();
+
+    let mut sites = Vec::new();
+    if mode == "to-state" {
+        for st in &parsed.state_handlers {
+            if st.name == state_name {
+                let preview = lines.get(st.name_range.start.line as usize).map_or("", |l| l.trim()).to_owned();
+                sites.push(SpawnSite {
+                    path: source_path.clone(),
+                    range: st.name_range,
+                    preview,
+                });
+            }
+        }
+        if sites.is_empty() {
+            for loc in find_state_handler_in_project(&project, state_name) {
+                let preview = project
+                    .read_file(&loc.path)
+                    .ok()
+                    .and_then(|t| t.lines().nth(loc.range.start.line as usize).map(|l| l.trim().to_owned()))
+                    .unwrap_or_else(|| state_name.to_owned());
+                sites.push(SpawnSite { path: loc.path, range: loc.range, preview });
+            }
+        }
+        return open_or_pick_sites(
+            &project,
+            &source_path,
+            anchor_line,
+            &format!("State handler `{state_name}`"),
+            &format!("No state handler `{state_name}` found for `{actor_name}`"),
+            &sites,
+        );
+    }
+
+    for tr in &parsed.behavior_transitions {
+        if tr.target_state_name.as_deref() == Some(state_name) {
+            let preview = lines.get(tr.line as usize).map_or("", |l| l.trim()).to_owned();
+            sites.push(SpawnSite {
+                path: source_path.clone(),
+                range: tr.call_range,
+                preview,
+            });
+        }
+    }
+    if sites.is_empty() {
+        let query = TextQuery {
+            pattern: state_name.to_owned(),
+            regex: false,
+            case_sensitive: true,
+            whole_word: true,
+            include: vec!["**/*.java".into(), "**/*.kt".into(), "**/*.kts".into(), "**/*.scala".into()],
+            exclude: vec![],
+        };
+        if let Ok(search) = project.search_text(&query, 100) {
+            let mut checked = Vec::new();
+            for m in search.matches {
+                if !m.line.contains("become") || checked.contains(&m.location.path) {
+                    continue;
+                }
+                checked.push(m.location.path.clone());
+                let Ok(ftext) = project.read_file(&m.location.path) else {
+                    continue;
+                };
+                let Some(flang) = SourceLang::from_path(&m.location.path) else {
+                    continue;
+                };
+                let fparsed = parse_source(&ftext, flang);
+                let flines: Vec<&str> = ftext.lines().collect();
+                for tr in fparsed.behavior_transitions {
+                    if tr.target_state_name.as_deref() == Some(state_name) {
+                        let preview = flines.get(tr.line as usize).map_or("", |l| l.trim()).to_owned();
+                        sites.push(SpawnSite {
+                            path: m.location.path.clone(),
+                            range: tr.call_range,
+                            preview,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    open_or_pick_sites(
+        &project,
+        &source_path,
+        anchor_line,
+        &format!("become({state_name}) callers"),
+        &format!("No `become({state_name})` transitions found"),
+        &sites,
+    )
+}
+
+pub fn find_helper_arg_kind(
+    project: &Project,
+    receiver_name: &str,
+    method_name: &str,
+    arg: &PropsHelperArg,
+) -> Option<HoconRefKind> {
+    if arg.known_kind.is_some() {
+        return arg.known_kind;
+    }
+
+    let type_locs = find_type_definitions(project, receiver_name, false);
+    for loc in type_locs {
+        let Ok(text) = project.read_file(&loc.path) else {
+            continue;
+        };
+        let Some(lang) = SourceLang::from_path(&loc.path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        for f in parsed.props_factories {
+            if f.method_name == method_name
+                && (f.owner_name == receiver_name
+                    || f.target_actor_name.as_deref() == Some(receiver_name))
+            {
+                if let Some(n) = arg.named_param.as_deref() {
+                    if let Some((_, _, kind)) = f.param_roles.iter().find(|(_, pn, _)| pn == n) {
+                        return Some(*kind);
+                    }
+                } else if let Some((_, _, kind)) = f.param_roles.iter().find(|(idx, _, _)| *idx == arg.index) {
+                    return Some(*kind);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_state_handler_in_project(project: &Project, state_name: &str) -> Vec<Location> {
+    let query = TextQuery {
+        pattern: state_name.to_owned(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: true,
+        include: vec!["**/*.java".into(), "**/*.kt".into(), "**/*.kts".into(), "**/*.scala".into()],
+        exclude: vec![],
+    };
+    let Ok(search) = project.search_text(&query, 50) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut checked = Vec::new();
+    for m in search.matches {
+        if checked.contains(&m.location.path) {
+            continue;
+        }
+        checked.push(m.location.path.clone());
+        let Ok(text) = project.read_file(&m.location.path) else {
+            continue;
+        };
+        let Some(lang) = SourceLang::from_path(&m.location.path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        for st in parsed.state_handlers {
+            if st.name == state_name {
+                out.push(Location { path: m.location.path.clone(), range: st.name_range });
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_constant_value(project: &Project, const_name: &str) -> Option<String> {
     let query = TextQuery {
         pattern: const_name.to_owned(),
         regex: false,

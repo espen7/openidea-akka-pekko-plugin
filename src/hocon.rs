@@ -26,6 +26,17 @@ pub fn is_builtin_dispatcher(key: &str) -> bool {
     BUILTIN_DISPATCHERS.contains(&key)
 }
 
+const BUILTIN_MAILBOXES: &[&str] = &[
+    "default-mailbox",
+    "akka.actor.default-mailbox",
+    "pekko.actor.default-mailbox",
+    "io.github.espen7.tapio.actor.default-mailbox",
+];
+
+pub fn is_builtin_mailbox(key: &str) -> bool {
+    BUILTIN_MAILBOXES.contains(&key)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoconEntry {
     pub full_key: String,
@@ -35,6 +46,7 @@ pub struct HoconEntry {
     pub value_range: Option<Range>,
     pub is_object: bool,
     pub looks_like_dispatcher: bool,
+    pub looks_like_mailbox: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +78,7 @@ pub struct ParsedHocon {
     pub entries: Vec<HoconEntry>,
     pub class_refs: Vec<HoconClassRef>,
     pub dispatcher_refs: Vec<HoconDispatcherRef>,
+    pub mailbox_refs: Vec<HoconDispatcherRef>,
     pub allow_java_serialization_off: bool,
     pub serialization_bound_types: Vec<String>,
 }
@@ -283,6 +296,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
 
         if next == Some("{") {
             let looks_like_dispatcher = raw_key.contains("dispatcher");
+            let looks_like_mailbox = raw_key.contains("mailbox");
             parsed.entries.push(HoconEntry {
                 full_key: full_key.clone(),
                 leaf_key: raw_key.clone(),
@@ -291,6 +305,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 value_range: None,
                 is_object: true,
                 looks_like_dispatcher,
+                looks_like_mailbox,
             });
             path_stack.push(raw_key);
             i += 2;
@@ -301,6 +316,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
             let after_op = tokens.get(i + 2);
             if after_op.is_some_and(|t| t.text == "{") {
                 let looks_like_dispatcher = raw_key.contains("dispatcher");
+                let looks_like_mailbox = raw_key.contains("mailbox");
                 parsed.entries.push(HoconEntry {
                     full_key: full_key.clone(),
                     leaf_key: raw_key.clone(),
@@ -309,6 +325,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                     value_range: None,
                     is_object: true,
                     looks_like_dispatcher,
+                    looks_like_mailbox,
                 });
                 path_stack.push(raw_key);
                 i += 3;
@@ -343,6 +360,15 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 parent.looks_like_dispatcher = true;
             }
 
+            // Detect mailbox section (`mailbox-type` / `mailbox-capacity` / `mailbox-push-timeout-time`).
+            if matches!(
+                raw_key.as_str(),
+                "mailbox-type" | "mailbox-capacity" | "mailbox-push-timeout-time"
+            ) && let Some(parent) = parsed.entries.iter_mut().rev().find(|e| e.is_object)
+            {
+                parent.looks_like_mailbox = true;
+            }
+
             record_semantics(
                 &path_stack,
                 &full_key,
@@ -361,6 +387,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 value_range,
                 is_object: false,
                 looks_like_dispatcher: false,
+                looks_like_mailbox: false,
             });
 
             i = val_end_idx;
@@ -485,9 +512,15 @@ fn record_semantics(
         });
     }
 
-    // 7. `dispatcher = my-io-dispatcher`
+    // 7. `dispatcher = my-io-dispatcher` / `mailbox = custom-mailbox`
     if raw_key == "dispatcher" && !val.is_empty() {
         parsed.dispatcher_refs.push(HoconDispatcherRef {
+            key: val.to_owned(),
+            range: vrange,
+        });
+    }
+    if raw_key == "mailbox" && !val.is_empty() {
+        parsed.mailbox_refs.push(HoconDispatcherRef {
             key: val.to_owned(),
             range: vrange,
         });
@@ -533,6 +566,7 @@ pub struct ProjectHoconIndex {
     pub files: BTreeMap<String, ParsedHocon>,
     pub all_keys: BTreeSet<String>,
     pub dispatchers: BTreeSet<String>,
+    pub mailboxes: BTreeSet<String>,
     pub allow_java_serialization_off: bool,
     pub bound_types: BTreeSet<String>,
     pub bound_simple_names: BTreeSet<String>,
@@ -570,6 +604,10 @@ impl ProjectHoconIndex {
                     index.dispatchers.insert(entry.full_key.clone());
                     index.dispatchers.insert(entry.leaf_key.clone());
                 }
+                if entry.looks_like_mailbox {
+                    index.mailboxes.insert(entry.full_key.clone());
+                    index.mailboxes.insert(entry.leaf_key.clone());
+                }
             }
             index.files.insert(path, parsed);
         }
@@ -578,14 +616,17 @@ impl ProjectHoconIndex {
     }
 
     pub fn has_key(&self, key: &str) -> bool {
-        self.all_keys.contains(key) || self.dispatchers.contains(key)
+        self.all_keys.contains(key) || self.dispatchers.contains(key) || self.mailboxes.contains(key)
     }
 
     pub fn find_key_locations(&self, key: &str) -> Vec<(String, Range)> {
         let mut locs = Vec::new();
         for (path, parsed) in &self.files {
             for entry in &parsed.entries {
-                if entry.full_key == key || (entry.looks_like_dispatcher && entry.leaf_key == key) {
+                if entry.full_key == key
+                    || (entry.looks_like_dispatcher && entry.leaf_key == key)
+                    || (entry.looks_like_mailbox && entry.leaf_key == key)
+                {
                     locs.push((path.clone(), entry.key_range));
                 }
             }

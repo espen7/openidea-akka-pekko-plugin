@@ -10,12 +10,12 @@ Branch: `develop` (branched from `master` at `v0.1.0`)
   - [x] Parse `actorOf(...)` (`context` / `getContext()` / `system` / `actorSystem`) & `ClusterSharding.start` / `startProxy` / `shardRegion`
   - [x] Update `find_spawn_sites`, `compute_definitions` (`Xxx.props(...)`), and `DocumentIndexer`
   - [x] Tests & commit
-- [ ] **Phase 2 — Custom `props(...)` Helper & `become(...)` Navigation**:
-  - [ ] HOCON mailbox index (`mailboxes`) & `.withMailbox(...)` (`HoconRefKind::Mailbox`)
-  - [ ] Custom `props(...)` helper parameter mapping (positional & named args, default values) -> HOCON completion, `⌘B`, diagnostics
-  - [ ] Parse `become(...)` / `unbecome()` & `StateHandlerMethod` (`Receive` methods/vals)
-  - [ ] `become` `⌘B` navigation, `show-behavior-transitions` gutter/command, and diagnostics inside state handlers
-  - [ ] Tests & commit
+- [x] **Phase 2 — Custom `props(...)` Helper & `become(...)` Navigation**:
+  - [x] HOCON mailbox index (`mailboxes`) & `.withMailbox(...)` (`HoconRefKind::Mailbox`)
+  - [x] Custom `props(...)` helper parameter mapping (positional & named args, default values) -> HOCON completion, `⌘B`, diagnostics
+  - [x] Parse `become(...)` / `unbecome()` & `StateHandlerMethod` (`Receive` methods/vals)
+  - [x] `become` `⌘B` navigation, `show-behavior-transitions` gutter/command, and diagnostics inside state handlers
+  - [x] Tests & commit
 - [ ] **Phase 3 — Cross-File Message Flow (M3)**:
   - [ ] Enrich `SendCall` (`tell`, `tellNoSender`, `ask`, `!`, `?`, singleton messages, `target_ref_hint` / `shardRegion`)
   - [ ] Parse `MessageHandler` (`receiveBuilder().match`/`matchEquals`, `instanceof`, Kotlin `when is`, Scala `case`)

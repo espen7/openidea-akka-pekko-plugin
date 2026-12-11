@@ -38,3 +38,8 @@ category = "Akka & Pekko"
 id = "show-hocon-usages"
 title = "Akka & Pekko: Find HOCON Code Usages"
 category = "Akka & Pekko"
+
+[[contributes.commands]]
+id = "show-behavior-transitions"
+title = "Akka & Pekko: Navigate Behavior State Transitions"
+category = "Akka & Pekko"

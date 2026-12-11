@@ -238,7 +238,7 @@ class HelperActor extends Actor {
 
 #[test]
 fn gutter_command_finds_spawn_sites_across_project() {
-    let host = MockHost::install().with_capabilities(&["project.read"]);
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
     host.set_project_root(Some("/proj"));
 
     let actor_path = "/proj/src/main/java/com/acme/OrderActor.java";
@@ -330,7 +330,7 @@ public class AppMain {
 
 #[test]
 fn code_to_hocon_and_hocon_to_code_bidirectional_support() {
-    let host = MockHost::install().with_capabilities(&["project.read"]);
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
     host.set_project_root(Some("/proj"));
 
     let conf_path = "/proj/src/main/resources/application.conf";
@@ -515,7 +515,7 @@ class OrderActor(worker: ActorRef) extends Actor {
 
 #[test]
 fn constant_backed_hocon_bidirectional_navigation() {
-    let host = MockHost::install().with_capabilities(&["project.read"]);
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
     host.set_project_root(Some("/proj"));
 
     let conf_path = "/proj/src/main/resources/application.conf";
@@ -642,7 +642,7 @@ class PlayerActor : ShardManagedActor() {
 
 #[test]
 fn factory_spawns_actor_of_and_cluster_sharding_navigation() {
-    let host = MockHost::install().with_capabilities(&["project.read"]);
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
     host.set_project_root(Some("/proj"));
 
     let player_path = "/proj/src/main/kotlin/com/acme/PlayerActor.kt";
@@ -813,4 +813,186 @@ object ClusterBoot {
         symbols: vec![],
     });
     assert!(boot_edges.references.iter().any(|a| a.key == "actor#PlayerActor"));
+}
+
+#[test]
+fn custom_props_helper_mailbox_and_become_navigation() {
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let conf_path = "/proj/src/main/resources/application.conf";
+    let conf_src = r#"worker-disp {
+  type = Dispatcher
+  executor = "fork-join-executor"
+}
+
+worker-mailbox {
+  mailbox-type = "org.apache.pekko.dispatch.BoundedMailbox"
+  mailbox-capacity = 100
+}
+"#;
+
+    let worker_path = "/proj/src/main/kotlin/com/acme/WorkerActor.kt";
+    let worker_src = r#"package com.acme
+
+import org.apache.pekko.actor.{AbstractActor, Props}
+
+class WorkerActor : AbstractActor() {
+    companion object {
+        fun props(name: String, disp: String, mb: String): Props {
+            return Props.create(WorkerActor::class.java)
+                .withDispatcher(disp)
+                .withMailbox(mb)
+        }
+    }
+
+    override fun createReceive(): Receive = idle()
+
+    private fun idle(): Receive = receiveBuilder()
+        .match(String::class.java) { _ -> context.become(active()) }
+        .build()
+
+    private fun active(): Receive = receiveBuilder()
+        .match(Int::class.java) { _ ->
+            Thread.sleep(5)
+            context.unbecome()
+        }
+        .build()
+}
+"#;
+
+    let caller_path = "/proj/src/main/kotlin/com/acme/Caller.kt";
+    let caller_src = r#"package com.acme
+
+import org.apache.pekko.actor.Props
+
+const val WORKER_DISP = "worker-disp"
+const val WORKER_MB = "worker-mailbox"
+
+object Caller {
+    fun buildOk(): Props = WorkerActor.props("w1", WORKER_DISP, WORKER_MB)
+    fun buildBad(): Props = WorkerActor.props("w2", "missing-disp", "missing-mb")
+    fun completeBlank(): Props = WorkerActor.props("w3", "worker-disp", "")
+}
+"#;
+
+    host.add_file(conf_path, conf_src);
+    host.add_file(worker_path, worker_src);
+    host.add_file(caller_path, caller_src);
+    host.set_symbols(
+        "/proj",
+        vec![SymbolInfo {
+            name: "WorkerActor".into(),
+            kind: "class".into(),
+            container: Some("com.acme".into()),
+            location: openidea_plugin::Location {
+                path: worker_path.into(),
+                range: Range::new(Position::new(4, 6), Position::new(4, 17)),
+            },
+        }],
+    );
+
+    host.on_search(move |query, _limit| {
+        if query.pattern == "WORKER_DISP" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: caller_path.into(),
+                        range: Range::new(Position::new(4, 10), Position::new(4, 21)),
+                    },
+                    line: "const val WORKER_DISP = \"worker-disp\"".into(),
+                }],
+                limit_hit: false,
+            })
+        } else if query.pattern == "WORKER_MB" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: caller_path.into(),
+                        range: Range::new(Position::new(5, 10), Position::new(5, 19)),
+                    },
+                    line: "const val WORKER_MB = \"worker-mailbox\"".into(),
+                }],
+                limit_hit: false,
+            })
+        } else {
+            Ok(openidea_plugin::TextSearch { matches: vec![], limit_hit: false })
+        }
+    });
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. Cross-file custom `props(...)` helper diagnostics flag missing dispatcher & mailbox, not valid constants or `"w1"`.
+    let caller_doc = Document {
+        path: caller_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: caller_src.into(),
+    };
+    let diags = plugin.diagnostics(&caller_doc);
+    let missing: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code.as_deref() == Some(CODE_MISSING_HOCON_KEY))
+        .collect();
+    assert_eq!(missing.len(), 2, "expected 2 missing keys (disp + mb): {diags:?}");
+    assert!(missing.iter().any(|d| d.message.contains("missing-disp")));
+    assert!(missing.iter().any(|d| d.message.contains("missing-mb")));
+
+    // 2. Cross-file `⌘B` on `WORKER_MB` jumps to `worker-mailbox` in `application.conf`.
+    let line_8 = caller_src.lines().nth(8).unwrap();
+    let mb_col = line_8.find("WORKER_MB").unwrap() as u32 + 2;
+    let mb_locs = plugin.definition(&caller_doc, Position::new(8, mb_col));
+    assert_eq!(mb_locs.len(), 1);
+    assert_eq!(mb_locs[0].path, conf_path);
+    assert_eq!(mb_locs[0].range.start.line, 5);
+
+    // 3. Cross-file completion inside `WorkerActor.props("w3", "worker-disp", "")` suggests `worker-mailbox`.
+    let line_10 = caller_src.lines().nth(10).unwrap();
+    let blank_col = line_10.rfind("\"\"").unwrap() as u32 + 1;
+    let completions = plugin.completion(&caller_doc, Position::new(10, blank_col), None);
+    assert!(
+        completions.iter().any(|c| c.label == "worker-mailbox"),
+        "expected mailbox completion: {completions:?}"
+    );
+
+    // 4. `become(active())` `⌘B` jumps to `private fun active()`, and Gutter finds `become(active())` caller.
+    let worker_doc = Document {
+        path: worker_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: worker_src.into(),
+    };
+    let line_16 = worker_src.lines().nth(16).unwrap();
+    let active_col = line_16.find("active()").unwrap() as u32 + 2;
+    let state_locs = plugin.definition(&worker_doc, Position::new(16, active_col));
+    assert_eq!(state_locs.len(), 1);
+    assert_eq!(state_locs[0].path, worker_path);
+    assert_eq!(state_locs[0].range.start.line, 19);
+
+    let worker_diags = plugin.diagnostics(&worker_doc);
+    assert!(worker_diags
+        .iter()
+        .any(|d| d.code.as_deref() == Some(CODE_BLOCKING_CALL)));
+
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: worker_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: worker_src.into(),
+    });
+    let to_callers = markers
+        .iter()
+        .find(|m| m.tooltip.contains("Actor state `active`"))
+        .expect("state handler gutter");
+    host.open_editor(worker_path, "kotlin", worker_src, &[]);
+    plugin
+        .run_command(
+            &to_callers.command,
+            &host.invocation(),
+            to_callers.argument.as_deref(),
+        )
+        .unwrap();
+    let active_editor = host.invocation().editor().unwrap();
+    assert_eq!(active_editor.path(), worker_path);
+    assert_eq!(active_editor.selections().unwrap()[0].start.line, 16);
 }

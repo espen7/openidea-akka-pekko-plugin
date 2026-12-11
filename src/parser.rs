@@ -357,16 +357,57 @@ pub struct StringConstant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoconRefKind {
     Dispatcher,
+    Mailbox,
     ConfigPath,
 }
 
-/// Code string or constant identifier referencing a HOCON dispatcher or config key.
+/// Code string or constant identifier referencing a HOCON dispatcher, mailbox, or config key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoconCodeRef {
     pub kind: HoconRefKind,
     pub key: String,
     pub const_name: Option<String>,
     pub range: Range,
+}
+
+/// Argument passed to a custom `props(...)` / `createProps(...)` helper call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropsHelperArg {
+    pub index: usize,
+    pub named_param: Option<String>,
+    pub key: String,
+    pub const_name: Option<String>,
+    pub range: Range,
+    pub known_kind: Option<HoconRefKind>,
+}
+
+/// Call site of a custom `props(...)` helper that may accept dispatcher/mailbox args.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropsHelperCall {
+    pub receiver_name: String,
+    pub method_name: String,
+    pub args: Vec<PropsHelperArg>,
+}
+
+/// Actor state method/property returning `Receive` targeted by `context.become(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateHandlerMethod {
+    pub actor_index: usize,
+    pub name: String,
+    pub name_range: Range,
+    pub body_start_byte: usize,
+    pub body_end_byte: usize,
+}
+
+/// `context.become(...)` / `unbecome()` transition inside an Actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorTransition {
+    pub actor_index: usize,
+    pub target_state_name: Option<String>,
+    pub target_range: Option<Range>,
+    pub is_unbecome: bool,
+    pub call_range: Range,
+    pub line: u32,
 }
 
 /// Message send (`tell`, `!`, `ask`) with a statically recognizable message class name.
@@ -383,6 +424,7 @@ pub struct PropsFactoryDecl {
     pub method_name: String,
     pub target_actor_name: Option<String>,
     pub params: Vec<String>,
+    pub param_roles: Vec<(usize, String, HoconRefKind)>,
     pub name_range: Range,
     pub body_start_byte: usize,
     pub body_end_byte: usize,
@@ -432,8 +474,11 @@ pub struct ParsedFile {
     pub blocking_calls: Vec<BlockingCall>,
     pub props_calls: Vec<PropsCall>,
     pub props_factories: Vec<PropsFactoryDecl>,
+    pub props_helper_calls: Vec<PropsHelperCall>,
     pub spawn_calls: Vec<ActorSpawnCall>,
     pub shard_regions: Vec<ShardRegionRef>,
+    pub state_handlers: Vec<StateHandlerMethod>,
+    pub behavior_transitions: Vec<BehaviorTransition>,
     pub log_calls: Vec<LogCall>,
     pub hocon_refs: Vec<HoconCodeRef>,
     pub send_calls: Vec<SendCall>,
@@ -452,10 +497,29 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
     let (all_types, actors, static_spans) =
         parse_types_and_actors(text, &tokens, lang, package.as_deref(), &frameworks, &mut positions);
     let string_constants = scan_string_constants(text, &tokens, lang, &mut positions);
-    let (sender_captures, blocking_calls) =
-        scan_actor_bodies(text, &tokens, lang, &actors, has_scala_future, &mut positions);
+    let (state_handlers, behavior_transitions) =
+        scan_state_handlers_and_transitions(text, &tokens, lang, &actors, &mut positions);
+    let (sender_captures, blocking_calls) = scan_actor_bodies(
+        text,
+        &tokens,
+        lang,
+        &actors,
+        &state_handlers,
+        has_scala_future,
+        &mut positions,
+    );
     let props_calls = scan_props_calls(&tokens, lang, &frameworks, &actors, &static_spans, &mut positions);
-    let props_factories = scan_props_factories(text, &tokens, lang, &frameworks, &actors, &mut positions);
+    let mut hocon_refs = scan_hocon_refs(text, &tokens, &frameworks, &string_constants, &mut positions);
+    let props_factories = scan_props_factories(
+        text,
+        &tokens,
+        lang,
+        &frameworks,
+        &actors,
+        &string_constants,
+        &mut hocon_refs,
+        &mut positions,
+    );
     let (spawn_calls, shard_regions) = scan_spawn_calls(
         text,
         &tokens,
@@ -467,12 +531,20 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         &static_spans,
         &mut positions,
     );
+    let props_helper_calls = scan_props_helper_calls(
+        text,
+        &tokens,
+        &frameworks,
+        &props_factories,
+        &string_constants,
+        &mut hocon_refs,
+        &mut positions,
+    );
     let log_calls = if has_logging_adapter {
         scan_log_calls(text, &tokens, &mut positions)
     } else {
         Vec::new()
     };
-    let hocon_refs = scan_hocon_refs(text, &tokens, &frameworks, &string_constants, &mut positions);
     let send_calls = scan_send_calls(&tokens, lang, &frameworks, &mut positions);
 
     ParsedFile {
@@ -486,8 +558,11 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         blocking_calls,
         props_calls,
         props_factories,
+        props_helper_calls,
         spawn_calls,
         shard_regions,
+        state_handlers,
+        behavior_transitions,
         log_calls,
         hocon_refs,
         send_calls,
@@ -990,6 +1065,7 @@ fn scan_actor_bodies(
     tokens: &[Token<'_>],
     lang: SourceLang,
     actors: &[ActorClass],
+    state_handlers: &[StateHandlerMethod],
     has_scala_future: bool,
     positions: &mut Positions<'_>,
 ) -> (Vec<SenderCapture>, Vec<BlockingCall>) {
@@ -1003,6 +1079,11 @@ fn scan_actor_bodies(
             continue;
         }
         let body = &tokens[start_tok..end_tok];
+        let actor_states: Vec<(usize, usize)> = state_handlers
+            .iter()
+            .filter(|s| s.actor_index == actor_idx)
+            .map(|s| (s.body_start_byte, s.body_end_byte))
+            .collect();
 
         let mut scope_stack: Vec<BraceScope> = Vec::new();
         let mut msg_handler_depth = 0usize;
@@ -1016,6 +1097,9 @@ fn scan_actor_bodies(
         let mut i = 0usize;
         while i < body.len() {
             let tok = body[i];
+            let in_state_handler = actor_states
+                .iter()
+                .any(|&(s, e)| tok.start >= s && tok.end <= e);
 
             if tok.text == "(" {
                 paren_depth += 1;
@@ -1107,8 +1191,8 @@ fn scan_actor_bodies(
                 continue;
             }
 
-            // Check blocking calls inside message handlers or non-custom-executor async callbacks.
-            if (msg_handler_depth > 0 || async_depth > 0)
+            // Check blocking calls inside message handlers, state handlers, or non-custom-executor async callbacks.
+            if (msg_handler_depth > 0 || in_state_handler || async_depth > 0)
                 && let Some((end_idx, api_name)) = match_blocking_call(body, i)
             {
                 blocking_calls.push(BlockingCall {
@@ -1605,12 +1689,15 @@ fn extract_scala_class_of(tokens: &[Token<'_>], positions: &mut Positions<'_>) -
     (None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_props_factories(
     text: &str,
     tokens: &[Token<'_>],
     lang: SourceLang,
     frameworks: &DetectedFrameworks,
     actors: &[ActorClass],
+    string_constants: &[StringConstant],
+    hocon_refs: &mut Vec<HoconCodeRef>,
     positions: &mut Positions<'_>,
 ) -> Vec<PropsFactoryDecl> {
     if frameworks.is_empty() {
@@ -1780,8 +1867,18 @@ fn scan_props_factories(
 
         if let Some((name_tok, open_p, close_p, b_start, b_end, _)) = matched {
             let owner_name = type_stack.last().map(|s| s.name.clone()).unwrap_or_default();
-            let params = extract_param_names(&tokens[open_p + 1..close_p], lang);
+            let param_slice = &tokens[open_p + 1..close_p];
+            let params = extract_param_names(param_slice, lang);
             let body_toks = &tokens[b_start..=b_end.min(tokens.len() - 1)];
+            let param_roles = infer_param_roles(
+                text,
+                param_slice,
+                &params,
+                body_toks,
+                string_constants,
+                hocon_refs,
+                positions,
+            );
             let (mut target_actor_name, _) = extract_target_from_props_tokens(body_toks, lang, positions);
             if target_actor_name.is_none() && actors.iter().any(|a| a.name == owner_name) {
                 target_actor_name = Some(owner_name.clone());
@@ -1791,6 +1888,7 @@ fn scan_props_factories(
                 method_name: name_tok.clean_ident().to_owned(),
                 target_actor_name,
                 params,
+                param_roles,
                 name_range: positions.range(name_tok.start, name_tok.end),
                 body_start_byte: tokens[b_start].start,
                 body_end_byte: tokens[b_end.min(tokens.len() - 1)].end,
@@ -2332,6 +2430,472 @@ fn resolve_props_expr_tokens(
     (None, None, None, None)
 }
 
+fn infer_param_roles(
+    text: &str,
+    param_slice: &[Token<'_>],
+    params: &[String],
+    body_toks: &[Token<'_>],
+    string_constants: &[StringConstant],
+    hocon_refs: &mut Vec<HoconCodeRef>,
+    positions: &mut Positions<'_>,
+) -> Vec<(usize, String, HoconRefKind)> {
+    let mut roles = Vec::new();
+    let arg_slices = split_top_level_args(param_slice);
+
+    for (idx, pname) in params.iter().enumerate() {
+        let mut kind = None;
+        for w in body_toks.windows(5) {
+            if w[0].text == "."
+                && w[1].is_ident()
+                && w[2].text == "("
+                && w[3].is_ident()
+                && w[3].clean_ident() == pname
+                && w[4].text == ")"
+            {
+                if w[1].text == "withDispatcher" {
+                    kind = Some(HoconRefKind::Dispatcher);
+                    break;
+                } else if w[1].text == "withMailbox" {
+                    kind = Some(HoconRefKind::Mailbox);
+                    break;
+                }
+            }
+        }
+        if kind.is_none() {
+            let lower = pname.to_ascii_lowercase();
+            if lower.contains("dispatcher") {
+                kind = Some(HoconRefKind::Dispatcher);
+            } else if lower.contains("mailbox") {
+                kind = Some(HoconRefKind::Mailbox);
+            }
+        }
+        if let Some(ref_kind) = kind {
+            roles.push((idx, pname.clone(), ref_kind));
+            // Capture default parameter values (e.g. `dispatcher: String = PLAYER_ACTOR_DISPATCHER`).
+            if let Some(pslice) = arg_slices.get(idx)
+                && let Some(eq) = pslice.iter().position(|t| t.text == "=")
+            {
+                let default_toks = &pslice[eq + 1..];
+                if default_toks.len() == 1
+                    && let TokenKind::StringLit { inner_start, inner_end } = default_toks[0].kind
+                {
+                    let range = positions.range(inner_start, inner_end);
+                    if !hocon_refs.iter().any(|r| r.range == range) {
+                        hocon_refs.push(HoconCodeRef {
+                            kind: ref_kind,
+                            key: text[inner_start..inner_end].to_owned(),
+                            const_name: None,
+                            range,
+                        });
+                    }
+                } else if let Some(const_tok) = extract_const_ident(default_toks) {
+                    let cname = const_tok.clean_ident();
+                    let resolved = string_constants
+                        .iter()
+                        .find(|c| c.name == cname)
+                        .map(|c| c.value.clone())
+                        .unwrap_or_default();
+                    let range = positions.range(const_tok.start, const_tok.end);
+                    if !hocon_refs.iter().any(|r| r.range == range) {
+                        hocon_refs.push(HoconCodeRef {
+                            kind: ref_kind,
+                            key: resolved,
+                            const_name: Some(cname.to_owned()),
+                            range,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    roles
+}
+
+fn scan_props_helper_calls(
+    text: &str,
+    tokens: &[Token<'_>],
+    frameworks: &DetectedFrameworks,
+    props_factories: &[PropsFactoryDecl],
+    string_constants: &[StringConstant],
+    hocon_refs: &mut Vec<HoconCodeRef>,
+    positions: &mut Positions<'_>,
+) -> Vec<PropsHelperCall> {
+    if frameworks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].is_ident()
+            && is_upper_type_name(tokens[i].clean_ident())
+            && !matches!(tokens[i].clean_ident(), "Props" | "System" | "Properties" | "Config")
+            && !(i > 0 && tokens[i - 1].text == ".")
+            && let Some((recv_tok, method_tok, open_idx, close_idx)) =
+                match_factory_call_at(tokens, i, props_factories)
+        {
+            let recv_name = recv_tok.clean_ident().to_owned();
+            let method_name = method_tok.clean_ident().to_owned();
+            let local_factory = props_factories
+                .iter()
+                .find(|f| f.owner_name == recv_name && f.method_name == method_name);
+
+            let raw_args = split_top_level_args(&tokens[open_idx + 1..close_idx]);
+            let mut parsed_args = Vec::new();
+
+            for (idx, arg) in raw_args.iter().enumerate() {
+                let (named_param, val_toks) =
+                    if arg.len() >= 3 && arg[0].is_ident() && arg[1].text == "=" {
+                        (Some(arg[0].clean_ident().to_owned()), &arg[2..])
+                    } else {
+                        (None, *arg)
+                    };
+
+                let known_kind = named_param
+                    .as_deref()
+                    .and_then(|n| {
+                        let lower = n.to_ascii_lowercase();
+                        if lower.contains("dispatcher") {
+                            Some(HoconRefKind::Dispatcher)
+                        } else if lower.contains("mailbox") {
+                            Some(HoconRefKind::Mailbox)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        local_factory.and_then(|f| {
+                            if let Some(n) = named_param.as_deref() {
+                                f.param_roles
+                                    .iter()
+                                    .find(|(_, pname, _)| pname == n)
+                                    .map(|(_, _, k)| *k)
+                            } else {
+                                f.param_roles
+                                    .iter()
+                                    .find(|(pidx, _, _)| *pidx == idx)
+                                    .map(|(_, _, k)| *k)
+                            }
+                        })
+                    });
+
+                if val_toks.len() == 1
+                    && let TokenKind::StringLit { inner_start, inner_end } = val_toks[0].kind
+                {
+                    let key = text[inner_start..inner_end].to_owned();
+                    let range = positions.range(inner_start, inner_end);
+                    if let Some(kind) = known_kind
+                        && !hocon_refs.iter().any(|r| r.range == range)
+                    {
+                        hocon_refs.push(HoconCodeRef {
+                            kind,
+                            key: key.clone(),
+                            const_name: None,
+                            range,
+                        });
+                    }
+                    parsed_args.push(PropsHelperArg {
+                        index: idx,
+                        named_param,
+                        key,
+                        const_name: None,
+                        range,
+                        known_kind,
+                    });
+                } else if let Some(const_tok) = extract_const_ident(val_toks) {
+                    let cname = const_tok.clean_ident();
+                    if matches!(cname, "this" | "self" | "null" | "true" | "false") {
+                        continue;
+                    }
+                    let resolved = string_constants
+                        .iter()
+                        .find(|c| c.name == cname)
+                        .map(|c| c.value.clone())
+                        .unwrap_or_default();
+                    let range = positions.range(const_tok.start, const_tok.end);
+                    if let Some(kind) = known_kind
+                        && !hocon_refs.iter().any(|r| r.range == range)
+                    {
+                        hocon_refs.push(HoconCodeRef {
+                            kind,
+                            key: resolved.clone(),
+                            const_name: Some(cname.to_owned()),
+                            range,
+                        });
+                    }
+                    parsed_args.push(PropsHelperArg {
+                        index: idx,
+                        named_param,
+                        key: resolved,
+                        const_name: Some(cname.to_owned()),
+                        range,
+                        known_kind,
+                    });
+                }
+            }
+
+            if !parsed_args.is_empty() {
+                out.push(PropsHelperCall {
+                    receiver_name: recv_name,
+                    method_name,
+                    args: parsed_args,
+                });
+            }
+
+            // Advance past `Receiver.method(` (not `close_idx`) so nested calls inside args are still visited if any.
+            i = open_idx + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    out
+}
+
+fn scan_state_handlers_and_transitions(
+    text: &str,
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    actors: &[ActorClass],
+    positions: &mut Positions<'_>,
+) -> (Vec<StateHandlerMethod>, Vec<BehaviorTransition>) {
+    let mut state_handlers = Vec::new();
+    let mut transitions = Vec::new();
+
+    for (actor_idx, actor) in actors.iter().enumerate() {
+        let start_tok = tokens.partition_point(|t| t.start < actor.body_start_byte);
+        let end_tok = tokens.partition_point(|t| t.end <= actor.body_end_byte);
+        if start_tok >= end_tok {
+            continue;
+        }
+        let body = &tokens[start_tok..end_tok];
+        let mut brace_depth = 0usize;
+        let mut i = 0usize;
+
+        while i < body.len() {
+            let tok = body[i];
+            if tok.text == "{" {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if tok.text == "}" {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+
+            // 1. StateHandlerMethod at top level of the Actor body (`brace_depth == 1`).
+            if brace_depth == 1 {
+                let matched_state = match lang {
+                    SourceLang::Java => {
+                        if tok.is_ident()
+                            && tok.text == "Receive"
+                            && !body.get(i.wrapping_sub(1)).is_some_and(|p| p.text == "new")
+                            && let Some(name_tok) = body.get(i + 1).filter(|t| t.is_ident())
+                            && body.get(i + 2).map(|t| t.text) == Some("(")
+                            && let Some(close_p) = matching_delimiter(body, i + 2, "(", ")")
+                            && body.get(close_p + 1).map(|t| t.text) == Some("{")
+                            && let Some(close_b) = matching_delimiter(body, close_p + 1, "{", "}")
+                        {
+                            Some((name_tok, close_p + 1, close_b))
+                        } else {
+                            None
+                        }
+                    }
+                    SourceLang::Kotlin => {
+                        if tok.is_ident()
+                            && tok.text == "fun"
+                            && let Some(name_tok) = body.get(i + 1).filter(|t| t.is_ident())
+                            && body.get(i + 2).map(|t| t.text) == Some("(")
+                            && let Some(close_p) = matching_delimiter(body, i + 2, "(", ")")
+                        {
+                            let mut cur = close_p + 1;
+                            let mut returns_receive = false;
+                            if body.get(cur).map(|t| t.text) == Some(":") {
+                                cur += 1;
+                                while cur < body.len() && !matches!(body[cur].text, "{" | "=") {
+                                    if body[cur].is_ident() && body[cur].text == "Receive" {
+                                        returns_receive = true;
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                            if returns_receive {
+                                if body.get(cur).map(|t| t.text) == Some("{")
+                                    && let Some(close_b) = matching_delimiter(body, cur, "{", "}")
+                                {
+                                    Some((name_tok, cur, close_b))
+                                } else if body.get(cur).map(|t| t.text) == Some("=") {
+                                    let end = find_expr_body_end(text, body, cur + 1);
+                                    Some((name_tok, cur + 1, end))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else if tok.is_ident()
+                            && tok.text == "val"
+                            && let Some(name_tok) = body.get(i + 1).filter(|t| t.is_ident())
+                        {
+                            let mut cur = i + 2;
+                            let mut is_receive_type = false;
+                            if body.get(cur).map(|t| t.text) == Some(":") {
+                                cur += 1;
+                                while cur < body.len() && !matches!(body[cur].text, "=" | "\n" | "}") {
+                                    if body[cur].is_ident() && body[cur].text == "Receive" {
+                                        is_receive_type = true;
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                            if body.get(cur).map(|t| t.text) == Some("=") {
+                                let end = find_expr_body_end(text, body, cur + 1);
+                                let has_rb = body[cur + 1..=end]
+                                    .iter()
+                                    .any(|t| t.is_ident() && t.text == "receiveBuilder");
+                                if is_receive_type || has_rb {
+                                    Some((name_tok, cur + 1, end))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    SourceLang::Scala => {
+                        if tok.is_ident()
+                            && matches!(tok.text, "def" | "val")
+                            && let Some(name_tok) = body.get(i + 1).filter(|t| t.is_ident())
+                        {
+                            let mut cur = i + 2;
+                            while body.get(cur).map(|t| t.text) == Some("(")
+                                && let Some(cp) = matching_delimiter(body, cur, "(", ")")
+                            {
+                                cur = cp + 1;
+                            }
+                            let mut is_receive_type = false;
+                            if body.get(cur).map(|t| t.text) == Some(":") {
+                                cur += 1;
+                                while cur < body.len() && !matches!(body[cur].text, "=" | "{") {
+                                    if body[cur].is_ident()
+                                        && matches!(body[cur].text, "Receive" | "PartialFunction")
+                                    {
+                                        is_receive_type = true;
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                            if body.get(cur).map(|t| t.text) == Some("=") {
+                                cur += 1;
+                            }
+                            if is_receive_type {
+                                if body.get(cur).map(|t| t.text) == Some("{")
+                                    && let Some(close_b) = matching_delimiter(body, cur, "{", "}")
+                                {
+                                    Some((name_tok, cur, close_b))
+                                } else {
+                                    let end = find_expr_body_end(text, body, cur);
+                                    (cur <= end).then_some((name_tok, cur, end))
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                if let Some((name_tok, b_start, b_end)) = matched_state {
+                    let sname = name_tok.clean_ident();
+                    if !MESSAGE_HANDLER_METHODS.contains(&sname) {
+                        state_handlers.push(StateHandlerMethod {
+                            actor_index: actor_idx,
+                            name: sname.to_owned(),
+                            name_range: positions.range(name_tok.start, name_tok.end),
+                            body_start_byte: body[b_start].start,
+                            body_end_byte: body[b_end.min(body.len() - 1)].end,
+                        });
+                    }
+                }
+            }
+
+            // 2. `context.become(...)` / `getContext().become(...)` / `become(...)` / `unbecome()`.
+            if tok.is_ident()
+                && matches!(tok.text, "become" | "unbecome")
+                && body.get(i + 1).map(|t| t.text) == Some("(")
+                && let Some(close_p) = matching_delimiter(body, i + 1, "(", ")")
+            {
+                let ok_recv = if i > 0 && body[i - 1].text == "." {
+                    matches!(prev_receiver_ident(body, i), Some("context" | "getContext" | "this"))
+                } else {
+                    true
+                };
+                if ok_recv {
+                    let is_unbecome = tok.text == "unbecome";
+                    let span_start = find_receiver_chain_start(body, i);
+                    let call_range = positions.range(body[span_start].start, body[close_p].end);
+                    let line = call_range.start.line;
+                    let (target_state_name, target_range) = if is_unbecome {
+                        (None, None)
+                    } else {
+                        let args = split_top_level_args(&body[i + 2..close_p]);
+                        args.first()
+                            .and_then(|first| extract_become_target(first, positions))
+                            .map(|(n, r)| (Some(n), Some(r)))
+                            .unwrap_or((None, None))
+                    };
+                    transitions.push(BehaviorTransition {
+                        actor_index: actor_idx,
+                        target_state_name,
+                        target_range,
+                        is_unbecome,
+                        call_range,
+                        line,
+                    });
+                }
+            }
+
+            i += 1;
+        }
+    }
+
+    (state_handlers, transitions)
+}
+
+fn extract_become_target(
+    arg: &[Token<'_>],
+    positions: &mut Positions<'_>,
+) -> Option<(String, Range)> {
+    // Strip optional `this.` prefix.
+    let slice = if arg.len() >= 3 && arg[0].text == "this" && arg[1].text == "." {
+        &arg[2..]
+    } else {
+        arg
+    };
+    let head = slice.first().filter(|t| t.is_ident())?;
+    let name = head.clean_ident();
+    if matches!(name, "receiveBuilder" | "getReceiveBuilder" | "new") {
+        return None;
+    }
+    // Accept `state` or `state(...)` (and disallow chained `.method` after `()`).
+    if slice.len() == 1 {
+        return Some((name.to_owned(), positions.range(head.start, head.end)));
+    }
+    if slice.get(1).map(|t| t.text) == Some("(")
+        && let Some(close) = matching_delimiter(slice, 1, "(", ")")
+        && close + 1 == slice.len()
+    {
+        return Some((name.to_owned(), positions.range(head.start, head.end)));
+    }
+    None
+}
+
 fn scan_log_calls(text: &str, tokens: &[Token<'_>], positions: &mut Positions<'_>) -> Vec<LogCall> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -2590,6 +3154,7 @@ fn scan_hocon_refs(
             let method = tokens[i + 1].text;
             let kind = match method {
                 "withDispatcher" | "fromConfig" => Some(HoconRefKind::Dispatcher),
+                "withMailbox" => Some(HoconRefKind::Mailbox),
                 "lookup" if is_dispatcher_lookup(tokens, i) => Some(HoconRefKind::Dispatcher),
                 "getConfig"
                 | "getString"
@@ -2977,5 +3542,63 @@ fun boot(system: ActorSystem) {
         assert_eq!(parsed.shard_regions.len(), 1);
         assert_eq!(parsed.shard_regions[0].type_name, "Player");
         assert_eq!(parsed.shard_regions[0].var_name.as_deref(), Some("region"));
+    }
+
+    #[test]
+    fn parses_custom_props_helper_mailbox_and_become_state_handlers() {
+        let src = r#"package com.acme
+
+import org.apache.pekko.actor.{AbstractActor, Props}
+
+class SessionActor : AbstractActor() {
+    companion object {
+        const val WORKER_DISP = "worker-disp"
+        const val WORKER_MB = "worker-mb"
+
+        fun props(name: String, disp: String, mb: String): Props {
+            return Props.create(SessionActor::class.java)
+                .withDispatcher(disp)
+                .withMailbox(mb)
+        }
+    }
+
+    override fun createReceive(): Receive = idle
+
+    private val idle: Receive = receiveBuilder()
+        .match(String::class.java) { _ ->
+            context.become(authenticated())
+        }
+        .build()
+
+    private fun authenticated(): Receive {
+        Thread.sleep(10)
+        return receiveBuilder()
+            .match(Integer::class.java) { _ -> context.unbecome() }
+            .build()
+    }
+}
+"#;
+        let parsed = parse_source(src, SourceLang::Kotlin);
+        assert_eq!(parsed.props_factories.len(), 1);
+        assert_eq!(
+            parsed.props_factories[0].param_roles,
+            vec![
+                (1, "disp".to_owned(), HoconRefKind::Dispatcher),
+                (2, "mb".to_owned(), HoconRefKind::Mailbox),
+            ]
+        );
+        assert_eq!(parsed.state_handlers.len(), 2);
+        assert_eq!(parsed.state_handlers[0].name, "idle");
+        assert_eq!(parsed.state_handlers[1].name, "authenticated");
+        assert_eq!(parsed.behavior_transitions.len(), 2);
+        assert_eq!(
+            parsed.behavior_transitions[0].target_state_name.as_deref(),
+            Some("authenticated")
+        );
+        assert!(!parsed.behavior_transitions[0].is_unbecome);
+        assert!(parsed.behavior_transitions[1].is_unbecome);
+        // Blocking call inside `authenticated()` state handler is detected!
+        assert_eq!(parsed.blocking_calls.len(), 1);
+        assert_eq!(parsed.blocking_calls[0].api_name, "Thread.sleep");
     }
 }

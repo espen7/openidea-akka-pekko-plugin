@@ -25,6 +25,9 @@ impl Plugin for AkkaPekkoPlugin {
         match id {
             navigation::CMD_SHOW_SPAWN_SITES => navigation::run_show_spawn_sites(ctx, arg),
             navigation::CMD_SHOW_HOCON_USAGES => navigation::run_show_hocon_usages(ctx, arg),
+            navigation::CMD_SHOW_BEHAVIOR_TRANSITIONS => {
+                navigation::run_show_behavior_transitions(ctx, arg)
+            }
             _ => Err(format!("unknown command {id}").into()),
         }
     }
