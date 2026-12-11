@@ -1,0 +1,641 @@
+use openidea_akka_pekko_plugin::AkkaPekkoPlugin;
+use openidea_akka_pekko_plugin::diagnostics::{
+    CODE_BLOCKING_CALL, CODE_LOG_CONCAT, CODE_LOG_PLACEHOLDER, CODE_MISSING_HOCON_KEY,
+    CODE_SENDER_IN_ASYNC, CODE_UNREGISTERED_SERIALIZATION, CODE_UNRESOLVED_HOCON_CLASS,
+    CODE_UNSAFE_PROPS,
+};
+use openidea_plugin::diagnostics::DiagnosticsProvider;
+use openidea_plugin::indexing::{Document as IndexDocument, DocumentIndexer};
+use openidea_plugin::language_features::{Document as FeatureDocument, LanguageFeatures};
+use openidea_plugin::mock::MockHost;
+use openidea_plugin::providers::{Document, Providers};
+use openidea_plugin::text::offset;
+use openidea_plugin::{Plugin, Position, Range, SymbolInfo, TextEdit};
+
+fn apply_edits(text: &str, edits: &[TextEdit]) -> String {
+    let mut byte_edits: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let start = offset(text, e.range.start).expect("valid start offset");
+            let end = offset(text, e.range.end).expect("valid end offset");
+            (start, end, e.text.as_str())
+        })
+        .collect();
+    byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = text.to_owned();
+    for (start, end, replacement) in byte_edits {
+        out.replace_range(start..end, replacement);
+    }
+    out
+}
+
+#[test]
+fn java_akka_diagnostics_and_quick_fixes() {
+    let _host = MockHost::install();
+    let src = r#"package com.acme;
+
+import akka.actor.AbstractLoggingActor;
+import akka.actor.ActorRef;
+import akka.actor.Props;
+import java.util.concurrent.CompletableFuture;
+
+public class PaymentActor extends AbstractLoggingActor {
+    class InnerWorker extends AbstractLoggingActor {
+        @Override
+        public Receive createReceive() {
+            return receiveBuilder().build();
+        }
+    }
+
+    @Override
+    public Receive createReceive() {
+        return receiveBuilder()
+            .match(String.class, cmd -> {
+                CompletableFuture.supplyAsync(() -> cmd)
+                    .thenAccept(res -> getSender().tell(res, getSelf()));
+                Thread.sleep(25);
+                Props.create(InnerWorker.class);
+                log().info("never matched");
+                getLog().info("Order {} status {}", cmd);
+                getLog().debug("raw " + cmd);
+                getLog().error(new RuntimeException("x"), "valid {}", cmd);
+            })
+            .build();
+    }
+}
+"#;
+    let doc = Document {
+        path: "/proj/src/main/java/com/acme/PaymentActor.java".into(),
+        language: "java".into(),
+        version: 1,
+        text: src.into(),
+    };
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let diags = plugin.diagnostics(&doc);
+    let codes: Vec<&str> = diags.iter().filter_map(|d| d.code.as_deref()).collect();
+
+    assert!(codes.contains(&CODE_SENDER_IN_ASYNC), "missing sender diag: {diags:?}");
+    assert!(codes.contains(&CODE_BLOCKING_CALL), "missing blocking diag: {diags:?}");
+    assert!(codes.contains(&CODE_UNSAFE_PROPS), "missing unsafe-props diag: {diags:?}");
+    assert!(codes.contains(&CODE_LOG_PLACEHOLDER), "missing log placeholder diag: {diags:?}");
+    assert!(codes.contains(&CODE_LOG_CONCAT), "missing log concat diag: {diags:?}");
+    // Valid error(Throwable, "valid {}", cmd) must not trigger a second placeholder mismatch.
+    assert_eq!(codes.iter().filter(|&&c| c == CODE_LOG_PLACEHOLDER).count(), 1);
+
+    // Quick fix 1: extract replyTo before CompletableFuture chain.
+    let sender_diag = diags.iter().find(|d| d.code.as_deref() == Some(CODE_SENDER_IN_ASYNC)).unwrap();
+    let actions = plugin.code_actions(&doc, sender_diag.range);
+    assert_eq!(actions.len(), 1);
+    let fixed = apply_edits(src, &actions[0].edits[0].1);
+    assert!(fixed.contains("final ActorRef replyTo = getSender();"), "{fixed}");
+    assert!(fixed.contains(".thenAccept(res -> replyTo.tell(res, getSelf()))"), "{fixed}");
+
+    // Quick fix 2: make inner Actor class static.
+    let props_diag = diags.iter().find(|d| d.code.as_deref() == Some(CODE_UNSAFE_PROPS)).unwrap();
+    let props_actions = plugin.code_actions(&doc, props_diag.range);
+    assert_eq!(props_actions.len(), 1);
+    let fixed_props = apply_edits(src, &props_actions[0].edits[0].1);
+    assert!(fixed_props.contains("static class InnerWorker"), "{fixed_props}");
+}
+
+#[test]
+fn kotlin_pekko_diagnostics_quickfix_and_gutter() {
+    let _host = MockHost::install();
+    let src = r#"package com.acme
+
+import org.apache.pekko.actor.AbstractActor
+import org.apache.pekko.actor.Props
+import java.util.concurrent.CompletableFuture
+
+class Gateway {
+    inner class ChildActor : AbstractActor() {
+        override fun createReceive(): Receive = receiveBuilder()
+            .match(String::class.java) { msg ->
+                CompletableFuture.runAsync {
+                    sender.tell(msg, self)
+                }
+            }
+            .build()
+    }
+
+    fun buildProps(): Props = Props.create(ChildActor::class.java)
+}
+"#;
+    let doc = Document {
+        path: "/proj/src/main/kotlin/com/acme/Gateway.kt".into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: src.into(),
+    };
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let diags = plugin.diagnostics(&doc);
+    let sender_diag = diags
+        .iter()
+        .find(|d| d.code.as_deref() == Some(CODE_SENDER_IN_ASYNC))
+        .expect("kotlin sender diag");
+    let sender_actions = plugin.code_actions(&doc, sender_diag.range);
+    let fixed_sender = apply_edits(src, &sender_actions[0].edits[0].1);
+    assert!(fixed_sender.contains("val replyTo = sender\n"), "{fixed_sender}");
+    assert!(fixed_sender.contains("replyTo.tell(msg, self)"), "{fixed_sender}");
+
+    let props_diag = diags
+        .iter()
+        .find(|d| d.code.as_deref() == Some(CODE_UNSAFE_PROPS))
+        .expect("kotlin unsafe props");
+    let props_actions = plugin.code_actions(&doc, props_diag.range);
+    let fixed_props = apply_edits(src, &props_actions[0].edits[0].1);
+    assert!(fixed_props.contains("    class ChildActor : AbstractActor()"), "{fixed_props}");
+
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: doc.path.clone(),
+        language: "kotlin".into(),
+        version: 1,
+        text: src.into(),
+    });
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].icon.as_deref(), Some("icons/actor.svg"));
+    assert!(markers[0].tooltip.contains("Apache Pekko Classic Actor"));
+}
+
+#[test]
+fn scala_tapio_persistent_actor_indexing_and_definition() {
+    let _host = MockHost::install();
+    let actor_src = r#"package com.acme
+
+import io.github.espen7.tapio.actor.{Actor, Props}
+import io.github.espen7.tapio.persistence.PersistentActor
+import scala.concurrent.{Await, Future}
+import scala.concurrent.duration._
+
+class JournalActor extends PersistentActor {
+  override def receiveCommand: Receive = {
+    case "ping" =>
+      Future {
+        sender() ! "pong"
+      }
+      Await.result(Future.successful(1), 1.second)
+      Props(new HelperActor)
+  }
+}
+
+class HelperActor extends Actor {
+  override def receive: Receive = {
+    case _ => Props[JournalActor]
+  }
+}
+"#;
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: "/proj/src/main/scala/com/acme/JournalActor.scala".into(),
+        language: "scala".into(),
+        version: 1,
+        text: actor_src.into(),
+    });
+    assert_eq!(markers.len(), 2);
+    assert_eq!(markers[0].icon.as_deref(), Some("icons/persistent_actor.svg"));
+    assert!(markers[0].tooltip.contains("Apache Pekko Persistent Actor"));
+    assert_eq!(markers[1].icon.as_deref(), Some("icons/actor.svg"));
+
+    let diags = plugin.diagnostics(&Document {
+        path: "/proj/src/main/scala/com/acme/JournalActor.scala".into(),
+        language: "scala".into(),
+        version: 1,
+        text: actor_src.into(),
+    });
+    let codes: Vec<&str> = diags.iter().filter_map(|d| d.code.as_deref()).collect();
+    assert!(codes.contains(&CODE_SENDER_IN_ASYNC));
+    assert!(codes.contains(&CODE_BLOCKING_CALL));
+    assert!(codes.contains(&CODE_UNSAFE_PROPS));
+
+    // Indexing publishes Actor definitions and Props references.
+    let edges = plugin.index(&IndexDocument {
+        path: "/proj/src/main/scala/com/acme/JournalActor.scala".into(),
+        text: actor_src.into(),
+        symbols: vec![],
+    });
+    assert!(edges.definitions.iter().any(|a| a.key == "actor#JournalActor"));
+    assert!(edges.definitions.iter().any(|a| a.key == "actor#com.acme.JournalActor"));
+    assert!(edges.references.iter().any(|a| a.key == "actor#JournalActor"));
+
+    // Go to Definition on `Props[JournalActor]` jumps to `JournalActor`.
+    let line_20 = actor_src.lines().nth(20).unwrap();
+    let col = line_20.find("JournalActor").unwrap() as u32 + 2;
+    let locs = plugin.definition(
+        &Document {
+            path: "/proj/src/main/scala/com/acme/JournalActor.scala".into(),
+            language: "scala".into(),
+            version: 1,
+            text: actor_src.into(),
+        },
+        Position::new(20, col),
+    );
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].range.start.line, 7);
+}
+
+#[test]
+fn gutter_command_finds_spawn_sites_across_project() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let actor_path = "/proj/src/main/java/com/acme/OrderActor.java";
+    let actor_src = r#"package com.acme;
+import akka.actor.AbstractActor;
+public class OrderActor extends AbstractActor {
+    @Override public Receive createReceive() { return receiveBuilder().build(); }
+}
+"#;
+    let main_path = "/proj/src/main/java/com/acme/AppMain.java";
+    let main_src = r#"package com.acme;
+import akka.actor.Props;
+public class AppMain {
+    void boot() {
+        Props.create(OrderActor.class);
+        Props.create(OrderActor.class, "arg");
+    }
+}
+"#;
+
+    host.add_file(actor_path, actor_src);
+    host.add_file(main_path, main_src);
+    host.open_editor(actor_path, "java", actor_src, &[]);
+    host.set_symbols(
+        "/proj",
+        vec![SymbolInfo {
+            name: "OrderActor".into(),
+            kind: "class".into(),
+            container: Some("com.acme".into()),
+            location: openidea_plugin::Location {
+                path: actor_path.into(),
+                range: Range::new(Position::new(2, 13), Position::new(2, 23)),
+            },
+        }],
+    );
+    host.on_search(move |query, _limit| {
+        assert_eq!(query.pattern, "OrderActor");
+        Ok(openidea_plugin::TextSearch {
+            matches: vec![
+                openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: main_path.into(),
+                        range: Range::new(Position::new(4, 21), Position::new(4, 31)),
+                    },
+                    line: "        Props.create(OrderActor.class);".into(),
+                },
+                openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: main_path.into(),
+                        range: Range::new(Position::new(5, 21), Position::new(5, 31)),
+                    },
+                    line: "        Props.create(OrderActor.class, \"arg\");".into(),
+                },
+            ],
+            limit_hit: false,
+        })
+    });
+
+    // Pick the second spawn site in the anchored picker.
+    host.answer_next_prompt(Some(&["1"]));
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: actor_path.into(),
+        language: "java".into(),
+        version: 1,
+        text: actor_src.into(),
+    });
+    assert_eq!(markers.len(), 1);
+
+    plugin
+        .run_command(
+            &markers[0].command,
+            &host.invocation(),
+            markers[0].argument.as_deref(),
+        )
+        .unwrap();
+
+    let pick_calls = host.pick_at_calls();
+    assert_eq!(pick_calls.len(), 1);
+    assert_eq!(pick_calls[0].path, actor_path);
+    assert_eq!(pick_calls[0].line, 2);
+    assert_eq!(pick_calls[0].keys, vec!["1"]);
+
+    let active = host.invocation().editor().unwrap();
+    assert_eq!(active.path(), main_path);
+    assert!(host.editor_text().contains("Props.create(OrderActor.class, \"arg\")"));
+}
+
+#[test]
+fn code_to_hocon_and_hocon_to_code_bidirectional_support() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let conf_path = "/proj/src/main/resources/application.conf";
+    let conf_src = r#"pekko {
+  actor {
+    allow-java-serialization = off
+    serializers {
+      jackson-cbor = "org.apache.pekko.serialization.jackson.JacksonCborSerializer"
+    }
+    serialization-bindings {
+      "com.acme.CborSerializable" = jackson-cbor
+      "com.acme.OrderPlaced" = jackson-cbor
+      "com.acme.GhostMessage" = jackson-cbor
+    }
+    deployment {
+      /orders {
+        dispatcher = missing-disp
+      }
+    }
+  }
+}
+
+my-io-dispatcher {
+  type = Dispatcher
+  executor = "thread-pool-executor"
+}
+"#;
+
+    let scala_path = "/proj/src/main/scala/com/acme/Orders.scala";
+    let scala_src = r#"package com.acme
+import org.apache.pekko.actor.{Actor, ActorRef, Props}
+
+trait CborSerializable
+case class OrderPlaced(id: String)
+case class MarkedCmd(id: String) extends CborSerializable
+case class UnboundCmd(id: String)
+
+class OrderActor(worker: ActorRef) extends Actor {
+  override def receive: Receive = {
+    case "go" =>
+      Props[OrderActor].withDispatcher("my-io-dispatcher")
+      Props[OrderActor].withDispatcher("default-dispatcher")
+      Props[OrderActor].withDispatcher("no-such-dispatcher")
+      worker ! OrderPlaced("1")
+      worker ! MarkedCmd("2")
+      worker ! UnboundCmd("3")
+  }
+}
+"#;
+
+    host.add_file(conf_path, conf_src);
+    host.add_file(scala_path, scala_src);
+    host.set_symbols(
+        "/proj",
+        vec![
+            SymbolInfo {
+                name: "CborSerializable".into(),
+                kind: "interface".into(),
+                container: Some("com.acme".into()),
+                location: openidea_plugin::Location {
+                    path: scala_path.into(),
+                    range: Range::new(Position::new(3, 6), Position::new(3, 22)),
+                },
+            },
+            SymbolInfo {
+                name: "OrderPlaced".into(),
+                kind: "class".into(),
+                container: Some("com.acme".into()),
+                location: openidea_plugin::Location {
+                    path: scala_path.into(),
+                    range: Range::new(Position::new(4, 11), Position::new(4, 22)),
+                },
+            },
+        ],
+    );
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. Scala diagnostics: missing dispatcher key + unbound serialization message only.
+    let scala_doc = Document {
+        path: scala_path.into(),
+        language: "scala".into(),
+        version: 1,
+        text: scala_src.into(),
+    };
+    let scala_diags = plugin.diagnostics(&scala_doc);
+    let missing_keys: Vec<_> = scala_diags
+        .iter()
+        .filter(|d| d.code.as_deref() == Some(CODE_MISSING_HOCON_KEY))
+        .collect();
+    assert_eq!(missing_keys.len(), 1, "expected 1 missing HOCON key: {scala_diags:?}");
+    assert!(missing_keys[0].message.contains("no-such-dispatcher"));
+
+    let ser_diags: Vec<_> = scala_diags
+        .iter()
+        .filter(|d| d.code.as_deref() == Some(CODE_UNREGISTERED_SERIALIZATION))
+        .collect();
+    assert_eq!(ser_diags.len(), 1, "expected only UnboundCmd flagged: {scala_diags:?}");
+    assert!(ser_diags[0].message.contains("UnboundCmd"));
+
+    // 2. Code -> HOCON Go to Definition on `"my-io-dispatcher"`.
+    let line_11 = scala_src.lines().nth(11).unwrap();
+    let disp_col = line_11.find("my-io-dispatcher").unwrap() as u32 + 2;
+    let hocon_locs = plugin.definition(&scala_doc, Position::new(11, disp_col));
+    assert_eq!(hocon_locs.len(), 1);
+    assert_eq!(hocon_locs[0].path, conf_path);
+    assert_eq!(hocon_locs[0].range.start.line, 19);
+
+    // 3. Code -> HOCON Completion inside `withDispatcher("my-io-dispatcher")`.
+    let completions = plugin.completion(&scala_doc, Position::new(11, disp_col), None);
+    assert!(completions.iter().any(|c| c.label == "my-io-dispatcher"));
+
+    // 4. HOCON diagnostics: unresolved GhostMessage & missing deployment dispatcher, no false positive on pekko JacksonCborSerializer.
+    let conf_doc = Document {
+        path: conf_path.into(),
+        language: "ini".into(),
+        version: 1,
+        text: conf_src.into(),
+    };
+    let conf_diags = plugin.diagnostics(&conf_doc);
+    let unresolved: Vec<_> = conf_diags
+        .iter()
+        .filter(|d| d.code.as_deref() == Some(CODE_UNRESOLVED_HOCON_CLASS))
+        .collect();
+    assert_eq!(unresolved.len(), 1, "expected only GhostMessage unresolved: {conf_diags:?}");
+    assert!(unresolved[0].message.contains("GhostMessage"));
+    assert!(conf_diags
+        .iter()
+        .any(|d| d.code.as_deref() == Some(CODE_MISSING_HOCON_KEY) && d.message.contains("missing-disp")));
+
+    // 5. HOCON -> Code Go to Definition on `"com.acme.OrderPlaced"`.
+    let line_8 = conf_src.lines().nth(8).unwrap();
+    let order_col = line_8.find("com.acme.OrderPlaced").unwrap() as u32 + 4;
+    let code_locs = plugin.definition(&conf_doc, Position::new(8, order_col));
+    assert_eq!(code_locs.len(), 1);
+    assert_eq!(code_locs[0].path, scala_path);
+    assert_eq!(code_locs[0].range.start.line, 4);
+
+    // 6. DocumentIndexer on `.conf` publishes hocon keys & class references.
+    let conf_edges = plugin.index(&IndexDocument {
+        path: conf_path.into(),
+        text: conf_src.into(),
+        symbols: vec![],
+    });
+    assert!(conf_edges.definitions.iter().any(|a| a.key == "hocon#my-io-dispatcher"));
+    assert!(conf_edges.references.iter().any(|a| a.key == "class#com.acme.OrderPlaced"));
+
+    // 7. HOCON Gutter actions + show-hocon-usages command.
+    let conf_markers = plugin.gutter_actions(&FeatureDocument {
+        path: conf_path.into(),
+        language: "ini".into(),
+        version: 1,
+        text: conf_src.into(),
+    });
+    let disp_marker = conf_markers
+        .iter()
+        .find(|m| m.tooltip.contains("my-io-dispatcher"))
+        .expect("dispatcher gutter marker");
+
+    host.on_search(move |query, _limit| {
+        assert_eq!(query.pattern, "my-io-dispatcher");
+        Ok(openidea_plugin::TextSearch {
+            matches: vec![openidea_plugin::TextMatch {
+                location: openidea_plugin::Location {
+                    path: scala_path.into(),
+                    range: Range::new(Position::new(11, 38), Position::new(11, 54)),
+                },
+                line: "      Props[OrderActor].withDispatcher(\"my-io-dispatcher\")".into(),
+            }],
+            limit_hit: false,
+        })
+    });
+    plugin
+        .run_command(
+            &disp_marker.command,
+            &host.invocation(),
+            disp_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), scala_path);
+}
+
+#[test]
+fn constant_backed_hocon_bidirectional_navigation() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let conf_path = "/proj/src/main/resources/application.conf";
+    let conf_src = r#"player-actor-dispatcher {
+  type = Dispatcher
+  executor = "fork-join-executor"
+}
+"#;
+    let consts_path = "/proj/src/main/kotlin/com/acme/Consts.kt";
+    let consts_src = r#"package com.acme
+
+const val PLAYER_ACTOR_DISPATCHER = "player-actor-dispatcher"
+"#;
+    let actor_path = "/proj/src/main/kotlin/com/acme/PlayerActor.kt";
+    let actor_src = r#"package com.acme
+
+import org.apache.pekko.actor.Props
+
+class PlayerActor : ShardManagedActor() {
+    companion object {
+        private const val MISSING_LOCAL_DISP = "missing-local-disp"
+
+        fun props(): Props {
+            return Props.create(PlayerActor::class.java) {
+                PlayerActor()
+            }.withDispatcher(PLAYER_ACTOR_DISPATCHER)
+        }
+
+        fun badProps(): Props {
+            return Props.create(PlayerActor::class.java).withDispatcher(MISSING_LOCAL_DISP)
+        }
+    }
+
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+"#;
+
+    host.add_file(conf_path, conf_src);
+    host.add_file(consts_path, consts_src);
+    host.add_file(actor_path, actor_src);
+
+    host.on_search(move |query, _limit| {
+        if query.pattern == "PLAYER_ACTOR_DISPATCHER" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![
+                    openidea_plugin::TextMatch {
+                        location: openidea_plugin::Location {
+                            path: consts_path.into(),
+                            range: Range::new(Position::new(2, 10), Position::new(2, 33)),
+                        },
+                        line: "const val PLAYER_ACTOR_DISPATCHER = \"player-actor-dispatcher\"".into(),
+                    },
+                    openidea_plugin::TextMatch {
+                        location: openidea_plugin::Location {
+                            path: actor_path.into(),
+                            range: Range::new(Position::new(11, 30), Position::new(11, 53)),
+                        },
+                        line: "            }.withDispatcher(PLAYER_ACTOR_DISPATCHER)".into(),
+                    },
+                ],
+                limit_hit: false,
+            })
+        } else if query.pattern == "player-actor-dispatcher" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: consts_path.into(),
+                        range: Range::new(Position::new(2, 37), Position::new(2, 60)),
+                    },
+                    line: "const val PLAYER_ACTOR_DISPATCHER = \"player-actor-dispatcher\"".into(),
+                }],
+                limit_hit: false,
+            })
+        } else {
+            Ok(openidea_plugin::TextSearch { matches: vec![], limit_hit: false })
+        }
+    });
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let actor_doc = Document {
+        path: actor_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: actor_src.into(),
+    };
+
+    // 1. Diagnostics: same-file missing constant flags missing-hocon-key; cross-file constant does not false-positive.
+    let diags = plugin.diagnostics(&actor_doc);
+    let missing: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code.as_deref() == Some(CODE_MISSING_HOCON_KEY))
+        .collect();
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].message.contains("missing-local-disp"));
+
+    // 2. Code -> HOCON Go to Definition on `PLAYER_ACTOR_DISPATCHER` jumps through Consts.kt to application.conf.
+    let line_11 = actor_src.lines().nth(11).unwrap();
+    let col = line_11.find("PLAYER_ACTOR_DISPATCHER").unwrap() as u32 + 4;
+    let locs = plugin.definition(&actor_doc, Position::new(11, col));
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].path, conf_path);
+    assert_eq!(locs[0].range.start.line, 0);
+
+    // 3. HOCON -> Code Gutter command discovers Consts.kt + PlayerActor.kt usages and opens chosen PlayerActor.kt.
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: conf_path.into(),
+        language: "ini".into(),
+        version: 1,
+        text: conf_src.into(),
+    });
+    assert_eq!(markers.len(), 1);
+    host.answer_next_prompt(Some(&["1"]));
+    plugin
+        .run_command(
+            &markers[0].command,
+            &host.invocation(),
+            markers[0].argument.as_deref(),
+        )
+        .unwrap();
+    let pick_calls = host.pick_at_calls();
+    assert_eq!(pick_calls.len(), 1);
+    assert_eq!(host.invocation().editor().unwrap().path(), actor_path);
+}

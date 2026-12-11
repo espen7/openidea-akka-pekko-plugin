@@ -1,0 +1,65 @@
+//! Akka & Apache Pekko Classic Actor plugin for OpenIDEA.
+
+pub mod code_actions;
+pub mod completion;
+pub mod diagnostics;
+pub mod framework;
+pub mod hocon;
+pub mod indexing;
+pub mod navigation;
+pub mod parser;
+
+use openidea_plugin::diagnostics::{Diagnostic, DiagnosticsProvider};
+use openidea_plugin::indexing::{Document as IndexDocument, DocumentIndexer, Edges};
+use openidea_plugin::language_features::{Document as FeatureDocument, GutterAction, LanguageFeatures};
+use openidea_plugin::providers::{CodeAction, CompletionItem, Document, Providers};
+use openidea_plugin::{Error, Invocation, Location, Plugin, Position, Range, register_plugin};
+
+#[derive(Default)]
+pub struct AkkaPekkoPlugin {
+    hocon_cache: hocon::HoconCache,
+}
+
+impl Plugin for AkkaPekkoPlugin {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            navigation::CMD_SHOW_SPAWN_SITES => navigation::run_show_spawn_sites(ctx, arg),
+            navigation::CMD_SHOW_HOCON_USAGES => navigation::run_show_hocon_usages(ctx, arg),
+            _ => Err(format!("unknown command {id}").into()),
+        }
+    }
+}
+
+impl DiagnosticsProvider for AkkaPekkoPlugin {
+    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        diagnostics::analyze_document(doc, &mut self.hocon_cache)
+    }
+}
+
+impl Providers for AkkaPekkoPlugin {
+    fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        completion::compute_completions(doc, at, &mut self.hocon_cache)
+    }
+
+    fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
+        code_actions::compute_code_actions(doc, selection)
+    }
+
+    fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        navigation::compute_definitions(doc, at, &mut self.hocon_cache)
+    }
+}
+
+impl LanguageFeatures for AkkaPekkoPlugin {
+    fn gutter_actions(&mut self, doc: &FeatureDocument) -> Vec<GutterAction> {
+        navigation::compute_gutter_actions(doc)
+    }
+}
+
+impl DocumentIndexer for AkkaPekkoPlugin {
+    fn index(&mut self, doc: &IndexDocument) -> Edges {
+        indexing::index_document(doc)
+    }
+}
+
+register_plugin!(AkkaPekkoPlugin, providers, diagnostics, language_features, indexing);

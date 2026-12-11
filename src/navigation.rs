@@ -1,0 +1,528 @@
+//! Gutter navigation, Code <-> HOCON Go to Definition, and cross-file usage queries.
+
+use crate::hocon::{HoconCache, is_hocon_document, parse_hocon};
+use crate::parser::{SourceLang, parse_source};
+use openidea_plugin::language_features::{Document as FeatureDocument, GutterAction};
+use openidea_plugin::providers::Document;
+use openidea_plugin::{
+    Error, Invocation, Location, NotificationLevel, PickItem, Position, Project, Range, TextQuery, host,
+};
+
+pub const CMD_SHOW_SPAWN_SITES: &str = "show-spawn-sites";
+pub const CMD_SHOW_HOCON_USAGES: &str = "show-hocon-usages";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnSite {
+    pub path: String,
+    pub range: Range,
+    pub preview: String,
+}
+
+pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
+    if is_hocon_document(&doc.path, &doc.language) {
+        return compute_hocon_gutter_actions(doc);
+    }
+
+    let Some(lang) = SourceLang::from_language_id(&doc.language).or_else(|| SourceLang::from_path(&doc.path))
+    else {
+        return Vec::new();
+    };
+    let parsed = parse_source(&doc.text, lang);
+    parsed
+        .actors
+        .into_iter()
+        .map(|actor| GutterAction {
+            line: actor.header_line,
+            icon: Some(actor.kind.marker_icon().to_owned()),
+            tooltip: format!(
+                "{} {} `{}` — Click to find Props spawn sites",
+                actor.framework.display_name(),
+                actor.kind.label(),
+                actor.name
+            ),
+            command: CMD_SHOW_SPAWN_SITES.to_owned(),
+            argument: Some(format!("{}|{}|{}|{}", doc.path, actor.header_line, actor.name, actor.fqn)),
+        })
+        .collect()
+}
+
+fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
+    let parsed = parse_hocon(&doc.text);
+    let mut actions = Vec::new();
+
+    for entry in &parsed.entries {
+        if entry.looks_like_dispatcher {
+            actions.push(GutterAction {
+                line: entry.key_range.start.line,
+                icon: Some("icons/actor.svg".to_owned()),
+                tooltip: format!("Dispatcher `{}` — Click to find code usages", entry.leaf_key),
+                command: CMD_SHOW_HOCON_USAGES.to_owned(),
+                argument: Some(format!(
+                    "{}|{}|dispatcher|{}",
+                    doc.path, entry.key_range.start.line, entry.leaf_key
+                )),
+            });
+        }
+    }
+
+    for cref in &parsed.class_refs {
+        actions.push(GutterAction {
+            line: cref.range.start.line,
+            icon: Some("icons/actor.svg".to_owned()),
+            tooltip: format!("Click to find references to `{}`", cref.simple_name),
+            command: CMD_SHOW_HOCON_USAGES.to_owned(),
+            argument: Some(format!(
+                "{}|{}|class|{}",
+                doc.path, cref.range.start.line, cref.simple_name
+            )),
+        });
+    }
+
+    actions
+}
+
+pub fn compute_definitions(
+    doc: &Document,
+    at: Position,
+    hocon_cache: &mut HoconCache,
+) -> Vec<Location> {
+    if is_hocon_document(&doc.path, &doc.language) {
+        return compute_hocon_definitions(doc, at, hocon_cache);
+    }
+
+    let Some(lang) = SourceLang::from_language_id(&doc.language).or_else(|| SourceLang::from_path(&doc.path))
+    else {
+        return Vec::new();
+    };
+    let parsed = parse_source(&doc.text, lang);
+
+    // 1. Code -> HOCON key navigation (`withDispatcher("...")` or `withDispatcher(CONST)`).
+    if let Some(href) = parsed.hocon_refs.iter().find(|r| contains_pos(r.range, at))
+        && let Some(project) = project_of(&doc.path)
+        && let Some(index) = hocon_cache.get_or_refresh(&project)
+    {
+        let resolved_key = if !href.key.is_empty() {
+            Some(href.key.clone())
+        } else if let Some(const_name) = &href.const_name {
+            resolve_constant_value(&project, const_name)
+        } else {
+            None
+        };
+        if let Some(key) = resolved_key {
+            return index
+                .find_key_locations(&key)
+                .into_iter()
+                .map(|(path, range)| Location { path, range })
+                .collect();
+        }
+        return Vec::new();
+    }
+
+    // 2. Props -> Actor definition navigation.
+    let Some(target_name) = parsed.props_calls.iter().find_map(|p| {
+        let range = p.target_range?;
+        contains_pos(range, at).then(|| p.actor_class_name.clone()).flatten()
+    }) else {
+        return Vec::new();
+    };
+
+    let local: Vec<Location> = parsed
+        .actors
+        .iter()
+        .filter(|a| a.name == target_name)
+        .map(|a| Location { path: doc.path.clone(), range: a.name_range })
+        .collect();
+    if !local.is_empty() {
+        return local;
+    }
+
+    let Some(project) = project_of(&doc.path) else {
+        return Vec::new();
+    };
+    find_type_definitions(&project, &target_name, true)
+}
+
+fn compute_hocon_definitions(
+    doc: &Document,
+    at: Position,
+    hocon_cache: &mut HoconCache,
+) -> Vec<Location> {
+    let parsed = parse_hocon(&doc.text);
+    let Some(project) = project_of(&doc.path) else {
+        return Vec::new();
+    };
+
+    // HOCON -> JVM Class (`serialization-bindings`, `mailbox-type`, `serializers`, `router`, `provider`, `class`).
+    if let Some(cref) = parsed.class_refs.iter().find(|c| contains_pos(c.range, at)) {
+        return find_type_definitions(&project, &cref.simple_name, false);
+    }
+
+    // HOCON -> HOCON (`deployment { ... dispatcher = my-io-dispatcher }`).
+    if let Some(dref) = parsed.dispatcher_refs.iter().find(|d| contains_pos(d.range, at))
+        && let Some(index) = hocon_cache.get_or_refresh(&project)
+    {
+        return index
+            .find_key_locations(&dref.key)
+            .into_iter()
+            .map(|(path, range)| Location { path, range })
+            .collect();
+    }
+
+    Vec::new()
+}
+
+pub fn run_show_spawn_sites(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let parsed_arg = arg.and_then(parse_gutter_arg);
+    let (source_path, anchor_line, actor_name) = if let Some((path, line, name, _fqn)) = parsed_arg {
+        (path, line, name)
+    } else {
+        let editor = ctx.editor().ok_or("no active editor")?;
+        let text = editor.document()?.text;
+        let lang = SourceLang::from_language_id(&editor.language())
+            .or_else(|| SourceLang::from_path(&editor.path()))
+            .ok_or("active file is not Java, Kotlin, or Scala")?;
+        let parsed = parse_source(&text, lang);
+        let cursor_line = editor
+            .selections()?
+            .first()
+            .map_or(0, |r| r.start.line);
+        let actor = parsed
+            .actors
+            .iter()
+            .find(|a| a.header_line == cursor_line)
+            .or_else(|| parsed.actors.first())
+            .ok_or("no Classic Actor class found in the current file")?;
+        (editor.path(), actor.header_line, actor.name.clone())
+    };
+
+    let project = ctx
+        .project()
+        .or_else(|| project_of(&source_path))
+        .ok_or("no project is open for this file")?;
+
+    let sites = find_spawn_sites(&project, &actor_name)?;
+    open_or_pick_sites(
+        &project,
+        &source_path,
+        anchor_line,
+        &format!("Spawn sites for {actor_name}"),
+        &format!("No Props spawn sites found for `{actor_name}`"),
+        &sites,
+    )
+}
+
+pub fn run_show_hocon_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let Some((source_path, anchor_line, kind, needle)) = arg.and_then(parse_gutter_arg) else {
+        return Err("missing HOCON target".into());
+    };
+    let project = ctx
+        .project()
+        .or_else(|| project_of(&source_path))
+        .ok_or("no project is open for this file")?;
+
+    let query = TextQuery {
+        pattern: needle.clone(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: kind == "class",
+        include: vec![
+            "**/*.java".into(),
+            "**/*.kt".into(),
+            "**/*.kts".into(),
+            "**/*.scala".into(),
+        ],
+        exclude: vec![],
+    };
+    let search = project.search_text(&query, 200)?;
+    let mut sites: Vec<SpawnSite> = Vec::new();
+    let mut discovered_consts: Vec<String> = Vec::new();
+    let mut matched_files: Vec<String> = Vec::new();
+
+    for m in search.matches {
+        if !matched_files.contains(&m.location.path) {
+            matched_files.push(m.location.path.clone());
+        }
+        sites.push(SpawnSite {
+            path: m.location.path,
+            range: m.location.range,
+            preview: m.line.trim().to_owned(),
+        });
+    }
+
+    // If a dispatcher/config string is bound to a constant (`const val DISP = "..."`),
+    // also search for code sites referencing that constant identifier.
+    if kind == "dispatcher" {
+        for path in &matched_files {
+            let Ok(text) = project.read_file(path) else {
+                continue;
+            };
+            let Some(lang) = SourceLang::from_path(path) else {
+                continue;
+            };
+            let parsed = parse_source(&text, lang);
+            for sc in parsed.string_constants {
+                if sc.value == needle && !discovered_consts.contains(&sc.name) {
+                    discovered_consts.push(sc.name);
+                }
+            }
+        }
+
+        for cname in discovered_consts {
+            let cquery = TextQuery {
+                pattern: cname.clone(),
+                regex: false,
+                case_sensitive: true,
+                whole_word: true,
+                include: vec![
+                    "**/*.java".into(),
+                    "**/*.kt".into(),
+                    "**/*.kts".into(),
+                    "**/*.scala".into(),
+                ],
+                exclude: vec![],
+            };
+            if let Ok(csearch) = project.search_text(&cquery, 100) {
+                for m in csearch.matches {
+                    let already = sites.iter().any(|s| {
+                        s.path == m.location.path && s.range.start.line == m.location.range.start.line
+                    });
+                    if !already {
+                        sites.push(SpawnSite {
+                            path: m.location.path,
+                            range: m.location.range,
+                            preview: m.line.trim().to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    open_or_pick_sites(
+        &project,
+        &source_path,
+        anchor_line,
+        &format!("Usages of {needle}"),
+        &format!("No code usages found for `{needle}`"),
+        &sites,
+    )
+}
+
+fn resolve_constant_value(project: &Project, const_name: &str) -> Option<String> {
+    let query = TextQuery {
+        pattern: const_name.to_owned(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: true,
+        include: vec![
+            "**/*.java".into(),
+            "**/*.kt".into(),
+            "**/*.kts".into(),
+            "**/*.scala".into(),
+        ],
+        exclude: vec![],
+    };
+    let search = project.search_text(&query, 50).ok()?;
+    let mut checked_files = Vec::new();
+    for m in search.matches {
+        if checked_files.contains(&m.location.path) {
+            continue;
+        }
+        checked_files.push(m.location.path.clone());
+        let Ok(text) = project.read_file(&m.location.path) else {
+            continue;
+        };
+        let Some(lang) = SourceLang::from_path(&m.location.path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        if let Some(found) = parsed.string_constants.into_iter().find(|c| c.name == const_name) {
+            return Some(found.value);
+        }
+    }
+    None
+}
+
+fn open_or_pick_sites(
+    project: &Project,
+    source_path: &str,
+    anchor_line: u32,
+    title: &str,
+    empty_msg: &str,
+    sites: &[SpawnSite],
+) -> Result<Option<String>, Error> {
+    if sites.is_empty() {
+        host::notify(NotificationLevel::Info, "Akka & Pekko", empty_msg);
+        return Ok(None);
+    }
+
+    if sites.len() == 1 {
+        let site = &sites[0];
+        host::open_editor(&site.path, Some(site.range))?;
+        return Ok(None);
+    }
+
+    let root = project.root().unwrap_or_default();
+    let items: Vec<PickItem> = sites
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let rel = s
+                .path
+                .strip_prefix(&root)
+                .map(|r| r.trim_start_matches(['/', '\\']))
+                .unwrap_or(&s.path);
+            PickItem::new(
+                &idx.to_string(),
+                &format!("{}:{}", rel, s.range.start.line + 1),
+            )
+            .description(&s.preview)
+        })
+        .collect();
+
+    if let Some(chosen) = host::pick_at(title, source_path, anchor_line, &items)?
+        && let Ok(idx) = chosen.parse::<usize>()
+        && let Some(site) = sites.get(idx)
+    {
+        host::open_editor(&site.path, Some(site.range))?;
+    }
+
+    Ok(None)
+}
+
+pub fn find_spawn_sites(project: &Project, actor_name: &str) -> Result<Vec<SpawnSite>, Error> {
+    let query = TextQuery {
+        pattern: actor_name.to_owned(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: true,
+        include: vec![
+            "**/*.java".into(),
+            "**/*.kt".into(),
+            "**/*.kts".into(),
+            "**/*.scala".into(),
+        ],
+        exclude: vec![],
+    };
+    let search = project.search_text(&query, 200)?;
+
+    let mut seen_files = Vec::new();
+    for m in &search.matches {
+        if m.line.contains("Props") && !seen_files.contains(&m.location.path) {
+            seen_files.push(m.location.path.clone());
+        }
+    }
+
+    let mut sites = Vec::new();
+    for file_path in seen_files {
+        let Ok(text) = project.read_file(&file_path) else {
+            continue;
+        };
+        let Some(lang) = SourceLang::from_path(&file_path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        let lines: Vec<&str> = text.lines().collect();
+        for p in parsed.props_calls {
+            if p.actor_class_name.as_deref() == Some(actor_name) {
+                let line_idx = p.call_range.start.line as usize;
+                let preview = lines.get(line_idx).map_or("", |l| l.trim()).to_owned();
+                sites.push(SpawnSite {
+                    path: file_path.clone(),
+                    range: p.call_range,
+                    preview,
+                });
+            }
+        }
+    }
+
+    Ok(sites)
+}
+
+fn find_type_definitions(project: &Project, type_name: &str, actors_only: bool) -> Vec<Location> {
+    let mut candidate_paths = Vec::new();
+    if let Ok(symbols) = project.symbols(type_name, 50) {
+        for sym in symbols {
+            if sym.name == type_name
+                && matches!(sym.kind.as_str(), "class" | "interface" | "object" | "enum")
+                && !candidate_paths.contains(&sym.location.path)
+            {
+                candidate_paths.push(sym.location.path);
+            }
+        }
+    }
+
+    if candidate_paths.is_empty() {
+        let query = TextQuery {
+            pattern: type_name.to_owned(),
+            regex: false,
+            case_sensitive: true,
+            whole_word: true,
+            include: vec![
+                "**/*.java".into(),
+                "**/*.kt".into(),
+                "**/*.scala".into(),
+            ],
+            exclude: vec![],
+        };
+        if let Ok(search) = project.search_text(&query, 50) {
+            for m in search.matches {
+                if !candidate_paths.contains(&m.location.path) {
+                    candidate_paths.push(m.location.path);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for path in candidate_paths {
+        let Ok(text) = project.read_file(&path) else {
+            continue;
+        };
+        let Some(lang) = SourceLang::from_path(&path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        if actors_only {
+            for actor in parsed.actors {
+                if actor.name == type_name {
+                    out.push(Location { path: path.clone(), range: actor.name_range });
+                }
+            }
+        } else {
+            for decl in parsed.all_types {
+                if decl.name == type_name {
+                    out.push(Location { path: path.clone(), range: decl.name_range });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn project_of(path: &str) -> Option<Project> {
+    host::projects().ok()?.into_iter().find(|p| {
+        p.root().is_ok_and(|root| {
+            path.strip_prefix(&root).is_some_and(|rest| {
+                rest.is_empty() || root.ends_with(['/', '\\']) || rest.starts_with(['/', '\\'])
+            })
+        })
+    })
+}
+
+fn parse_gutter_arg(arg: &str) -> Option<(String, u32, String, String)> {
+    let mut parts = arg.splitn(4, '|');
+    let path = parts.next()?.to_owned();
+    let line = parts.next()?.parse::<u32>().ok()?;
+    let name = parts.next()?.to_owned();
+    let fqn = parts.next().unwrap_or(&name).to_owned();
+    Some((path, line, name, fqn))
+}
+
+fn contains_pos(r: Range, p: Position) -> bool {
+    !pos_lt(p, r.start) && !pos_lt(r.end, p)
+}
+
+fn pos_lt(a: Position, b: Position) -> bool {
+    a.line < b.line || (a.line == b.line && a.character < b.character)
+}

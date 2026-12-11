@@ -1,0 +1,88 @@
+//! Background document indexer publishing Actor/Type definitions, Props references, and HOCON edges.
+
+use crate::hocon::{is_hocon_document, parse_hocon};
+use crate::parser::{SourceLang, parse_source};
+use openidea_plugin::indexing::{Anchor, Document, Edges};
+
+pub fn index_document(doc: &Document) -> Edges {
+    if is_hocon_document(&doc.path, "") {
+        return index_hocon_document(doc);
+    }
+
+    let Some(lang) = SourceLang::from_path(&doc.path) else {
+        return Edges::default();
+    };
+    let parsed = parse_source(&doc.text, lang);
+    let mut edges = Edges::default();
+
+    for decl in &parsed.all_types {
+        edges.definitions.push(Anchor {
+            key: format!("class#{}", decl.name),
+            range: decl.name_range,
+        });
+        if decl.fqn != decl.name {
+            edges.definitions.push(Anchor {
+                key: format!("class#{}", decl.fqn),
+                range: decl.name_range,
+            });
+        }
+    }
+
+    for actor in &parsed.actors {
+        edges.definitions.push(Anchor {
+            key: format!("actor#{}", actor.name),
+            range: actor.name_range,
+        });
+        if actor.fqn != actor.name {
+            edges.definitions.push(Anchor {
+                key: format!("actor#{}", actor.fqn),
+                range: actor.name_range,
+            });
+        }
+    }
+
+    for props in &parsed.props_calls {
+        if let (Some(name), Some(range)) = (&props.actor_class_name, props.target_range) {
+            edges.references.push(Anchor {
+                key: format!("actor#{name}"),
+                range,
+            });
+        }
+    }
+
+    for href in &parsed.hocon_refs {
+        edges.references.push(Anchor {
+            key: format!("hocon#{}", href.key),
+            range: href.range,
+        });
+    }
+
+    edges
+}
+
+fn index_hocon_document(doc: &Document) -> Edges {
+    let parsed = parse_hocon(&doc.text);
+    let mut edges = Edges::default();
+
+    for entry in &parsed.entries {
+        edges.definitions.push(Anchor {
+            key: format!("hocon#{}", entry.full_key),
+            range: entry.key_range,
+        });
+        if entry.looks_like_dispatcher && entry.leaf_key != entry.full_key {
+            edges.definitions.push(Anchor {
+                key: format!("hocon#{}", entry.leaf_key),
+                range: entry.key_range,
+            });
+        }
+    }
+
+    for cref in &parsed.class_refs {
+        edges.references.push(Anchor {
+            key: format!("class#{}", cref.fqn),
+            range: cref.range,
+        });
+    }
+
+    edges
+}

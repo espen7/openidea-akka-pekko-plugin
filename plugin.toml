@@ -1,0 +1,39 @@
+id = "espen7.akka-pekko"
+name = "Akka & Pekko"
+version = "0.1.0"
+description = "Classic Actor and HOCON support for Akka and Apache Pekko across Java, Kotlin, and Scala: Gutter navigation, Props/HOCON bidirectional Go to Definition, dispatcher/config completion, and static inspections for sender() async capture, blocking calls, unsafe Props, LoggingAdapter, and serialization bindings."
+authors = ["espen7"]
+license = "Apache-2.0"
+homepage = "https://github.com/espen7/openidea-akka-pekko-plugin"
+categories = ["frameworks", "linters"]
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["project.read"]
+
+[[contributes.markerIcons]]
+id = "actor"
+icon = "icons/actor.svg"
+
+[[contributes.markerIcons]]
+id = "persistent-actor"
+icon = "icons/persistent_actor.svg"
+
+[[contributes.documentIndexers]]
+extensions = ["java", "kt", "kts", "scala", "conf"]
+
+[[contributes.providers]]
+kinds = ["diagnostics", "code-actions", "definition", "completion", "gutter-actions"]
+languages = ["java", "kotlin", "scala", "ini", "hocon"]
+
+[[contributes.commands]]
+id = "show-spawn-sites"
+title = "Akka & Pekko: Find Actor Spawn Sites"
+category = "Akka & Pekko"
+
+[[contributes.commands]]
+id = "show-hocon-usages"
+title = "Akka & Pekko: Find HOCON Code Usages"
+category = "Akka & Pekko"
