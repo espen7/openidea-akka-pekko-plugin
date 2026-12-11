@@ -118,7 +118,47 @@ pub fn compute_definitions(
         return Vec::new();
     }
 
-    // 2. Props -> Actor definition navigation.
+    // 2. Props & factory-method -> Actor / factory definition navigation.
+    if let Some((target_name, factory_method)) = parsed.spawn_calls.iter().find_map(|s| {
+        if let Some(f_range) = s.factory_range
+            && contains_pos(f_range, at)
+        {
+            return s
+                .actor_class_name
+                .clone()
+                .map(|n| (n, s.factory_method_name.clone()));
+        }
+        if let Some(t_range) = s.target_range
+            && contains_pos(t_range, at)
+        {
+            return s.actor_class_name.clone().map(|n| (n, None));
+        }
+        None
+    }) {
+        if let Some(method_name) = factory_method {
+            let local_factory: Vec<Location> = parsed
+                .props_factories
+                .iter()
+                .filter(|f| {
+                    f.method_name == method_name
+                        && (f.owner_name == target_name
+                            || f.target_actor_name.as_deref() == Some(target_name.as_str()))
+                })
+                .map(|f| Location { path: doc.path.clone(), range: f.name_range })
+                .collect();
+            if !local_factory.is_empty() {
+                return local_factory;
+            }
+            if let Some(project) = project_of(&doc.path) {
+                let remote = find_factory_definitions(&project, &target_name, &method_name);
+                if !remote.is_empty() {
+                    return remote;
+                }
+            }
+        }
+        return resolve_actor_target_locations(&doc.path, parsed.actors.as_slice(), &target_name);
+    }
+
     let Some(target_name) = parsed.props_calls.iter().find_map(|p| {
         let range = p.target_range?;
         contains_pos(range, at).then(|| p.actor_class_name.clone()).flatten()
@@ -126,20 +166,27 @@ pub fn compute_definitions(
         return Vec::new();
     };
 
-    let local: Vec<Location> = parsed
-        .actors
+    resolve_actor_target_locations(&doc.path, &parsed.actors, &target_name)
+}
+
+fn resolve_actor_target_locations(
+    doc_path: &str,
+    actors: &[crate::parser::ActorClass],
+    target_name: &str,
+) -> Vec<Location> {
+    let local: Vec<Location> = actors
         .iter()
         .filter(|a| a.name == target_name)
-        .map(|a| Location { path: doc.path.clone(), range: a.name_range })
+        .map(|a| Location { path: doc_path.to_owned(), range: a.name_range })
         .collect();
     if !local.is_empty() {
         return local;
     }
 
-    let Some(project) = project_of(&doc.path) else {
+    let Some(project) = project_of(doc_path) else {
         return Vec::new();
     };
-    find_type_definitions(&project, &target_name, true)
+    find_type_definitions(&project, target_name, true)
 }
 
 fn compute_hocon_definitions(
@@ -408,7 +455,16 @@ pub fn find_spawn_sites(project: &Project, actor_name: &str) -> Result<Vec<Spawn
 
     let mut seen_files = Vec::new();
     for m in &search.matches {
-        if m.line.contains("Props") && !seen_files.contains(&m.location.path) {
+        let looks_like_spawn = m.line.contains("Props")
+            || m.line.contains(".props(")
+            || m.line.contains(".createProps(")
+            || m.line.contains(".actorProps(")
+            || m.line.contains("actorOf")
+            || m.line.contains("ClusterSharding")
+            || m.line.contains(".class")
+            || m.line.contains("::class")
+            || m.line.contains("classOf");
+        if looks_like_spawn && !seen_files.contains(&m.location.path) {
             seen_files.push(m.location.path.clone());
         }
     }
@@ -423,20 +479,66 @@ pub fn find_spawn_sites(project: &Project, actor_name: &str) -> Result<Vec<Spawn
         };
         let parsed = parse_source(&text, lang);
         let lines: Vec<&str> = text.lines().collect();
+
+        for s in parsed.spawn_calls {
+            if s.actor_class_name.as_deref() == Some(actor_name) {
+                let line_idx = s.call_range.start.line as usize;
+                let preview = lines.get(line_idx).map_or("", |l| l.trim()).to_owned();
+                if !sites
+                    .iter()
+                    .any(|existing: &SpawnSite| existing.path == file_path && existing.range.start.line == s.call_range.start.line)
+                {
+                    sites.push(SpawnSite {
+                        path: file_path.clone(),
+                        range: s.call_range,
+                        preview,
+                    });
+                }
+            }
+        }
+
         for p in parsed.props_calls {
             if p.actor_class_name.as_deref() == Some(actor_name) {
                 let line_idx = p.call_range.start.line as usize;
                 let preview = lines.get(line_idx).map_or("", |l| l.trim()).to_owned();
-                sites.push(SpawnSite {
-                    path: file_path.clone(),
-                    range: p.call_range,
-                    preview,
-                });
+                if !sites
+                    .iter()
+                    .any(|existing: &SpawnSite| existing.path == file_path && existing.range.start.line == p.call_range.start.line)
+                {
+                    sites.push(SpawnSite {
+                        path: file_path.clone(),
+                        range: p.call_range,
+                        preview,
+                    });
+                }
             }
         }
     }
 
     Ok(sites)
+}
+
+fn find_factory_definitions(project: &Project, actor_name: &str, method_name: &str) -> Vec<Location> {
+    let type_locs = find_type_definitions(project, actor_name, false);
+    let mut out = Vec::new();
+    for loc in type_locs {
+        let Ok(text) = project.read_file(&loc.path) else {
+            continue;
+        };
+        let Some(lang) = SourceLang::from_path(&loc.path) else {
+            continue;
+        };
+        let parsed = parse_source(&text, lang);
+        for f in parsed.props_factories {
+            if f.method_name == method_name
+                && (f.owner_name == actor_name
+                    || f.target_actor_name.as_deref() == Some(actor_name))
+            {
+                out.push(Location { path: loc.path.clone(), range: f.name_range });
+            }
+        }
+    }
+    out
 }
 
 fn find_type_definitions(project: &Project, type_name: &str, actors_only: bool) -> Vec<Location> {

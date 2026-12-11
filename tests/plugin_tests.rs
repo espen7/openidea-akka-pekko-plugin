@@ -639,3 +639,178 @@ class PlayerActor : ShardManagedActor() {
     assert_eq!(pick_calls.len(), 1);
     assert_eq!(host.invocation().editor().unwrap().path(), actor_path);
 }
+
+#[test]
+fn factory_spawns_actor_of_and_cluster_sharding_navigation() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let player_path = "/proj/src/main/kotlin/com/acme/PlayerActor.kt";
+    let player_src = r#"package com.acme
+
+import org.apache.pekko.actor.AbstractActor
+import org.apache.pekko.actor.Props
+
+class PlayerActor : AbstractActor() {
+    companion object {
+        fun props(): Props = Props.create(PlayerActor::class.java)
+    }
+
+    override fun createReceive(): Receive {
+        context.actorOf(WorkerActor.props("w1"), "worker-1")
+        return receiveBuilder().build()
+    }
+}
+"#;
+
+    let worker_path = "/proj/src/main/kotlin/com/acme/WorkerActor.kt";
+    let worker_src = r#"package com.acme
+
+import org.apache.pekko.actor.AbstractActor
+import org.apache.pekko.actor.Props
+
+class WorkerActor(val name: String) : AbstractActor() {
+    companion object {
+        fun props(name: String): Props = Props.create(WorkerActor::class.java, name)
+    }
+
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+"#;
+
+    let boot_path = "/proj/src/main/kotlin/com/acme/ClusterBoot.kt";
+    let boot_src = r#"package com.acme
+
+import org.apache.pekko.actor.ActorSystem
+import org.apache.pekko.cluster.sharding.ClusterSharding
+
+object ClusterBoot {
+    fun start(system: ActorSystem) {
+        ClusterSharding.get(system).start("Player", PlayerActor.props(), settings, extractor)
+    }
+}
+"#;
+
+    host.add_file(player_path, player_src);
+    host.add_file(worker_path, worker_src);
+    host.add_file(boot_path, boot_src);
+    host.set_symbols(
+        "/proj",
+        vec![
+            SymbolInfo {
+                name: "PlayerActor".into(),
+                kind: "class".into(),
+                container: Some("com.acme".into()),
+                location: openidea_plugin::Location {
+                    path: player_path.into(),
+                    range: Range::new(Position::new(5, 6), Position::new(5, 17)),
+                },
+            },
+            SymbolInfo {
+                name: "WorkerActor".into(),
+                kind: "class".into(),
+                container: Some("com.acme".into()),
+                location: openidea_plugin::Location {
+                    path: worker_path.into(),
+                    range: Range::new(Position::new(5, 6), Position::new(5, 17)),
+                },
+            },
+        ],
+    );
+
+    host.on_search(move |query, _limit| {
+        if query.pattern == "PlayerActor" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![
+                    openidea_plugin::TextMatch {
+                        location: openidea_plugin::Location {
+                            path: boot_path.into(),
+                            range: Range::new(Position::new(7, 52), Position::new(7, 63)),
+                        },
+                        line: "        ClusterSharding.get(system).start(\"Player\", PlayerActor.props(), settings, extractor)".into(),
+                    },
+                ],
+                limit_hit: false,
+            })
+        } else if query.pattern == "WorkerActor" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![
+                    openidea_plugin::TextMatch {
+                        location: openidea_plugin::Location {
+                            path: player_path.into(),
+                            range: Range::new(Position::new(11, 24), Position::new(11, 35)),
+                        },
+                        line: "        context.actorOf(WorkerActor.props(\"w1\"), \"worker-1\")".into(),
+                    },
+                ],
+                limit_hit: false,
+            })
+        } else {
+            Ok(openidea_plugin::TextSearch { matches: vec![], limit_hit: false })
+        }
+    });
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. WorkerActor gutter finds `context.actorOf(WorkerActor.props("w1"), "worker-1")` in PlayerActor.kt.
+    let worker_markers = plugin.gutter_actions(&FeatureDocument {
+        path: worker_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: worker_src.into(),
+    });
+    assert_eq!(worker_markers.len(), 1);
+    plugin
+        .run_command(
+            &worker_markers[0].command,
+            &host.invocation(),
+            worker_markers[0].argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), player_path);
+
+    // 2. PlayerActor gutter finds `ClusterSharding.get(system).start("Player", PlayerActor.props(), ...)`.
+    let player_markers = plugin.gutter_actions(&FeatureDocument {
+        path: player_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: player_src.into(),
+    });
+    assert_eq!(player_markers.len(), 1);
+    plugin
+        .run_command(
+            &player_markers[0].command,
+            &host.invocation(),
+            player_markers[0].argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), boot_path);
+
+    // 3. Go to Definition on `WorkerActor` vs `props` in `WorkerActor.props("w1")`.
+    let player_doc = Document {
+        path: player_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: player_src.into(),
+    };
+    let line_11 = player_src.lines().nth(11).unwrap();
+    let actor_col = line_11.find("WorkerActor").unwrap() as u32 + 2;
+    let actor_locs = plugin.definition(&player_doc, Position::new(11, actor_col));
+    assert_eq!(actor_locs.len(), 1);
+    assert_eq!(actor_locs[0].path, worker_path);
+    assert_eq!(actor_locs[0].range.start.line, 5);
+
+    let props_col = line_11.find("props").unwrap() as u32 + 1;
+    let factory_locs = plugin.definition(&player_doc, Position::new(11, props_col));
+    assert_eq!(factory_locs.len(), 1);
+    assert_eq!(factory_locs[0].path, worker_path);
+    assert_eq!(factory_locs[0].range.start.line, 7);
+
+    // 4. DocumentIndexer publishes `actor#PlayerActor` and `actor#WorkerActor` for factory/sharding calls.
+    let boot_edges = plugin.index(&IndexDocument {
+        path: boot_path.into(),
+        text: boot_src.into(),
+        symbols: vec![],
+    });
+    assert!(boot_edges.references.iter().any(|a| a.key == "actor#PlayerActor"));
+}

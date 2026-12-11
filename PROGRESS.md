@@ -5,11 +5,11 @@ Branch: `develop` (branched from `master` at `v0.1.0`)
 ## Checklist
 
 - [x] **Plugin Branding**: Download Akka SVG (`icons/plugin.svg`) & declare `icon = "icons/plugin.svg"` in `plugin.toml`.
-- [ ] **Phase 1 — Factory-Method Spawn Tracking & Cluster Sharding**:
-  - [ ] Parse `Props` factory methods (`static Props props(...)`, Kotlin `companion object`, Scala `object`)
-  - [ ] Parse `actorOf(...)` (`context` / `getContext()` / `system` / `actorSystem`) & `ClusterSharding.start` / `startProxy` / `shardRegion`
-  - [ ] Update `find_spawn_sites`, `compute_definitions` (`Xxx.props(...)`), and `DocumentIndexer`
-  - [ ] Tests & commit
+- [x] **Phase 1 — Factory-Method Spawn Tracking & Cluster Sharding**:
+  - [x] Parse `Props` factory methods (`static Props props(...)`, Kotlin `companion object`, Scala `object`)
+  - [x] Parse `actorOf(...)` (`context` / `getContext()` / `system` / `actorSystem`) & `ClusterSharding.start` / `startProxy` / `shardRegion`
+  - [x] Update `find_spawn_sites`, `compute_definitions` (`Xxx.props(...)`), and `DocumentIndexer`
+  - [x] Tests & commit
 - [ ] **Phase 2 — Custom `props(...)` Helper & `become(...)` Navigation**:
   - [ ] HOCON mailbox index (`mailboxes`) & `.withMailbox(...)` (`HoconRefKind::Mailbox`)
   - [ ] Custom `props(...)` helper parameter mapping (positional & named args, default values) -> HOCON completion, `⌘B`, diagnostics

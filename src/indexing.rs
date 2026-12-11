@@ -50,6 +50,17 @@ pub fn index_document(doc: &Document) -> Edges {
         }
     }
 
+    for spawn in &parsed.spawn_calls {
+        if let (Some(name), Some(range)) = (&spawn.actor_class_name, spawn.target_range)
+            && !edges.references.iter().any(|r| r.range == range)
+        {
+            edges.references.push(Anchor {
+                key: format!("actor#{name}"),
+                range,
+            });
+        }
+    }
+
     for href in &parsed.hocon_refs {
         edges.references.push(Anchor {
             key: format!("hocon#{}", href.key),

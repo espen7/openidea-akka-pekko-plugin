@@ -376,6 +376,49 @@ pub struct SendCall {
     pub range: Range,
 }
 
+/// Static / companion / object factory method returning `Props`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropsFactoryDecl {
+    pub owner_name: String,
+    pub method_name: String,
+    pub target_actor_name: Option<String>,
+    pub params: Vec<String>,
+    pub name_range: Range,
+    pub body_start_byte: usize,
+    pub body_end_byte: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnKind {
+    ContextChild,
+    SystemRoot,
+    ClusterSharding,
+    FactoryCall,
+}
+
+/// Spawn or sharding registration call (`actorOf`, `ClusterSharding.start`, `Xxx.props(...)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorSpawnCall {
+    pub kind: SpawnKind,
+    pub actor_class_name: Option<String>,
+    pub factory_method_name: Option<String>,
+    pub target_range: Option<Range>,
+    pub factory_range: Option<Range>,
+    pub call_range: Range,
+    pub enclosing_actor_index: Option<usize>,
+    pub actor_name_arg: Option<String>,
+    pub shard_type_name: Option<String>,
+    pub is_proxy: bool,
+}
+
+/// Reference to a `ClusterSharding...shardRegion(typeName)` handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardRegionRef {
+    pub type_name: String,
+    pub var_name: Option<String>,
+    pub range: Range,
+}
+
 /// Complete structural parse result for one file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedFile {
@@ -388,6 +431,9 @@ pub struct ParsedFile {
     pub sender_captures: Vec<SenderCapture>,
     pub blocking_calls: Vec<BlockingCall>,
     pub props_calls: Vec<PropsCall>,
+    pub props_factories: Vec<PropsFactoryDecl>,
+    pub spawn_calls: Vec<ActorSpawnCall>,
+    pub shard_regions: Vec<ShardRegionRef>,
     pub log_calls: Vec<LogCall>,
     pub hocon_refs: Vec<HoconCodeRef>,
     pub send_calls: Vec<SendCall>,
@@ -409,6 +455,18 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
     let (sender_captures, blocking_calls) =
         scan_actor_bodies(text, &tokens, lang, &actors, has_scala_future, &mut positions);
     let props_calls = scan_props_calls(&tokens, lang, &frameworks, &actors, &static_spans, &mut positions);
+    let props_factories = scan_props_factories(text, &tokens, lang, &frameworks, &actors, &mut positions);
+    let (spawn_calls, shard_regions) = scan_spawn_calls(
+        text,
+        &tokens,
+        lang,
+        &frameworks,
+        &actors,
+        &props_factories,
+        &string_constants,
+        &static_spans,
+        &mut positions,
+    );
     let log_calls = if has_logging_adapter {
         scan_log_calls(text, &tokens, &mut positions)
     } else {
@@ -427,6 +485,9 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         sender_captures,
         blocking_calls,
         props_calls,
+        props_factories,
+        spawn_calls,
+        shard_regions,
         log_calls,
         hocon_refs,
         send_calls,
@@ -1528,6 +1589,749 @@ fn extract_class_literal(inner: &[Token<'_>], positions: &mut Positions<'_>) -> 
     (None, None)
 }
 
+fn extract_scala_class_of(tokens: &[Token<'_>], positions: &mut Positions<'_>) -> (Option<String>, Option<Range>) {
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.is_ident() && tok.text == "classOf" && tokens.get(idx + 1).map(|t| t.text) == Some("[")
+            && let Some(bracket_end) = matching_delimiter(tokens, idx + 1, "[", "]")
+        {
+            return tokens[idx + 2..bracket_end]
+                .iter()
+                .rev()
+                .find(|t| t.is_ident())
+                .map(|t| (Some(t.clean_ident().to_owned()), Some(positions.range(t.start, t.end))))
+                .unwrap_or((None, None));
+        }
+    }
+    (None, None)
+}
+
+fn scan_props_factories(
+    text: &str,
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    frameworks: &DetectedFrameworks,
+    actors: &[ActorClass],
+    positions: &mut Positions<'_>,
+) -> Vec<PropsFactoryDecl> {
+    if frameworks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut type_stack: Vec<TypeScope> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.text == "{" {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if tok.text == "}" {
+            brace_depth = brace_depth.saturating_sub(1);
+            while type_stack.last().is_some_and(|s| s.brace_depth > brace_depth) {
+                type_stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+
+        // Track enclosing class / object / companion object scope.
+        if lang == SourceLang::Kotlin
+            && tok.is_ident()
+            && tok.text == "companion"
+            && tokens.get(i + 1).is_some_and(|t| t.is_ident() && t.text == "object")
+            && let Some(open_idx) = (i + 2..tokens.len()).find(|&k| tokens[k].text == "{")
+        {
+            let owner = type_stack.last().map(|s| s.name.clone()).unwrap_or_default();
+            brace_depth += 1;
+            type_stack.push(TypeScope { name: owner, is_object: true, brace_depth });
+            i = open_idx + 1;
+            continue;
+        }
+        if tok.is_ident()
+            && matches!(tok.text, "class" | "object" | "interface" | "trait")
+            && !(i > 0 && matches!(tokens[i - 1].text, "." | ":"))
+            && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+            && let Some(open_idx) = (i + 2..tokens.len())
+                .take_while(|&k| !matches!(tokens[k].text, ";" | "}"))
+                .find(|&k| tokens[k].text == "{")
+        {
+            brace_depth += 1;
+            type_stack.push(TypeScope {
+                name: name_tok.clean_ident().to_owned(),
+                is_object: tok.text == "object",
+                brace_depth,
+            });
+            i = open_idx + 1;
+            continue;
+        }
+
+        // Match factory method declarations returning `Props`:
+        // - Java: `Props props(...) { ... }`
+        // - Kotlin: `fun props(...): Props { ... }` or `fun props(...) = Props...`
+        // - Scala: `def props(...): Props = ...` or `def props(...) = Props...`
+        let matched = match lang {
+            SourceLang::Java => {
+                if tok.is_ident()
+                    && tok.text == "Props"
+                    && !tokens.get(i.wrapping_sub(1)).is_some_and(|p| matches!(p.text, "new" | "."))
+                    && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+                    && tokens.get(i + 2).map(|t| t.text) == Some("(")
+                    && let Some(close_paren) = matching_delimiter(tokens, i + 2, "(", ")")
+                    && tokens.get(close_paren + 1).map(|t| t.text) == Some("{")
+                    && let Some(close_brace) = matching_delimiter(tokens, close_paren + 1, "{", "}")
+                {
+                    Some((name_tok, i + 2, close_paren, close_paren + 1, close_brace, true))
+                } else {
+                    None
+                }
+            }
+            SourceLang::Kotlin => {
+                if tok.is_ident()
+                    && tok.text == "fun"
+                    && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+                    && tokens.get(i + 2).map(|t| t.text) == Some("(")
+                    && let Some(close_paren) = matching_delimiter(tokens, i + 2, "(", ")")
+                {
+                    let mut cur = close_paren + 1;
+                    let mut explicit_props_ret = false;
+                    if tokens.get(cur).map(|t| t.text) == Some(":") {
+                        cur += 1;
+                        while cur < tokens.len() && !matches!(tokens[cur].text, "{" | "=") {
+                            if tokens[cur].is_ident() && tokens[cur].text == "Props" {
+                                explicit_props_ret = true;
+                            }
+                            cur += 1;
+                        }
+                    }
+                    let body_bounds = if tokens.get(cur).map(|t| t.text) == Some("{") {
+                        matching_delimiter(tokens, cur, "{", "}").map(|end| (cur, end))
+                    } else if tokens.get(cur).map(|t| t.text) == Some("=") {
+                        let end = find_expr_body_end(text, tokens, cur + 1);
+                        Some((cur + 1, end))
+                    } else {
+                        None
+                    };
+                    let name = name_tok.clean_ident();
+                    let name_hint = matches!(name, "props" | "createProps" | "actorProps");
+                    if let Some((b_start, b_end)) = body_bounds
+                        && (explicit_props_ret
+                            || (name_hint
+                                && tokens[b_start..=b_end]
+                                    .iter()
+                                    .any(|t| t.is_ident() && t.text == "Props")))
+                    {
+                        Some((name_tok, i + 2, close_paren, b_start, b_end, true))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            SourceLang::Scala => {
+                if tok.is_ident()
+                    && tok.text == "def"
+                    && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+                    && tokens.get(i + 2).map(|t| t.text) == Some("(")
+                    && let Some(close_paren) = matching_delimiter(tokens, i + 2, "(", ")")
+                {
+                    let mut cur = close_paren + 1;
+                    let mut explicit_props_ret = false;
+                    if tokens.get(cur).map(|t| t.text) == Some(":") {
+                        cur += 1;
+                        while cur < tokens.len() && !matches!(tokens[cur].text, "=" | "{") {
+                            if tokens[cur].is_ident() && tokens[cur].text == "Props" {
+                                explicit_props_ret = true;
+                            }
+                            cur += 1;
+                        }
+                    }
+                    if tokens.get(cur).map(|t| t.text) == Some("=") {
+                        cur += 1;
+                    }
+                    let body_bounds = if tokens.get(cur).map(|t| t.text) == Some("{") {
+                        matching_delimiter(tokens, cur, "{", "}").map(|end| (cur, end))
+                    } else {
+                        let end = find_expr_body_end(text, tokens, cur);
+                        (cur <= end).then_some((cur, end))
+                    };
+                    let name = name_tok.clean_ident();
+                    let name_hint = matches!(name, "props" | "createProps" | "actorProps");
+                    if let Some((b_start, b_end)) = body_bounds
+                        && (explicit_props_ret
+                            || (name_hint
+                                && tokens[b_start..=b_end]
+                                    .iter()
+                                    .any(|t| t.is_ident() && t.text == "Props")))
+                    {
+                        Some((name_tok, i + 2, close_paren, b_start, b_end, true))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some((name_tok, open_p, close_p, b_start, b_end, _)) = matched {
+            let owner_name = type_stack.last().map(|s| s.name.clone()).unwrap_or_default();
+            let params = extract_param_names(&tokens[open_p + 1..close_p], lang);
+            let body_toks = &tokens[b_start..=b_end.min(tokens.len() - 1)];
+            let (mut target_actor_name, _) = extract_target_from_props_tokens(body_toks, lang, positions);
+            if target_actor_name.is_none() && actors.iter().any(|a| a.name == owner_name) {
+                target_actor_name = Some(owner_name.clone());
+            }
+            out.push(PropsFactoryDecl {
+                owner_name,
+                method_name: name_tok.clean_ident().to_owned(),
+                target_actor_name,
+                params,
+                name_range: positions.range(name_tok.start, name_tok.end),
+                body_start_byte: tokens[b_start].start,
+                body_end_byte: tokens[b_end.min(tokens.len() - 1)].end,
+            });
+            i = b_start;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn find_expr_body_end(text: &str, tokens: &[Token<'_>], start_idx: usize) -> usize {
+    let mut depth = 0usize;
+    let mut k = start_idx;
+    while k < tokens.len() {
+        let t = tokens[k];
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                if depth == 0 {
+                    return k.saturating_sub(1).max(start_idx);
+                }
+                depth -= 1;
+            }
+            ";" if depth == 0 => return k.saturating_sub(1).max(start_idx),
+            _ => {}
+        }
+        if depth == 0 && k > start_idx {
+            let gap = &text[tokens[k - 1].end..t.start];
+            if gap.contains('\n') && !matches!(tokens[k - 1].text, "." | "=" | "(" | "," | "+") && !matches!(t.text, ".") {
+                return k - 1;
+            }
+        }
+        k += 1;
+    }
+    tokens.len().saturating_sub(1)
+}
+
+fn extract_param_names(param_tokens: &[Token<'_>], lang: SourceLang) -> Vec<String> {
+    let mut out = Vec::new();
+    for param in split_top_level_args(param_tokens) {
+        // Strip default value `= ...` first.
+        let before_eq = match param.iter().position(|t| t.text == "=") {
+            Some(eq) => &param[..eq],
+            None => param,
+        };
+        let name = match lang {
+            SourceLang::Java => {
+                // `final String name` -> last ident
+                before_eq.iter().rev().find(|t| t.is_ident()).map(|t| t.clean_ident().to_owned())
+            }
+            SourceLang::Kotlin | SourceLang::Scala => {
+                // `val name: String` / `name: String` -> ident right before `:`, or last ident
+                if let Some(colon) = before_eq.iter().position(|t| t.text == ":") {
+                    before_eq[..colon]
+                        .iter()
+                        .rev()
+                        .find(|t| t.is_ident())
+                        .map(|t| t.clean_ident().to_owned())
+                } else {
+                    before_eq.iter().rev().find(|t| t.is_ident()).map(|t| t.clean_ident().to_owned())
+                }
+            }
+        };
+        if let Some(n) = name {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn extract_target_from_props_tokens(
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    positions: &mut Positions<'_>,
+) -> (Option<String>, Option<Range>) {
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.is_ident() && tok.text == "Props" {
+            if tokens.get(idx + 1).map(|t| t.text) == Some(".")
+                && tokens.get(idx + 2).is_some_and(|t| t.text == "create")
+                && tokens.get(idx + 3).map(|t| t.text) == Some("(")
+                && let Some(close) = matching_delimiter(tokens, idx + 3, "(", ")")
+            {
+                let (name, range) = extract_class_literal(&tokens[idx + 4..close], positions);
+                if name.is_some() {
+                    return (name, range);
+                }
+            }
+            if lang == SourceLang::Scala
+                && tokens.get(idx + 1).map(|t| t.text) == Some("[")
+                && let Some(close) = matching_delimiter(tokens, idx + 1, "[", "]")
+            {
+                if let Some(t) = tokens[idx + 2..close].iter().rev().find(|t| t.is_ident()) {
+                    return (Some(t.clean_ident().to_owned()), Some(positions.range(t.start, t.end)));
+                }
+            }
+            if lang == SourceLang::Scala
+                && tokens.get(idx + 1).map(|t| t.text) == Some("(")
+                && let Some(close) = matching_delimiter(tokens, idx + 1, "(", ")")
+            {
+                let inner = &tokens[idx + 2..close];
+                let (name, range) = extract_scala_class_of(inner, positions);
+                if name.is_some() {
+                    return (name, range);
+                }
+                if inner.first().is_some_and(|t| t.text == "new")
+                    && let Some(t) = inner.get(1).filter(|t| t.is_ident())
+                {
+                    return (Some(t.clean_ident().to_owned()), Some(positions.range(t.start, t.end)));
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_spawn_calls(
+    text: &str,
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    frameworks: &DetectedFrameworks,
+    actors: &[ActorClass],
+    props_factories: &[PropsFactoryDecl],
+    string_constants: &[StringConstant],
+    static_spans: &[(usize, usize)],
+    positions: &mut Positions<'_>,
+) -> (Vec<ActorSpawnCall>, Vec<ShardRegionRef>) {
+    if frameworks.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut spawns = Vec::new();
+    let mut shard_regions = Vec::new();
+    let mut local_props_vars: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+
+    let enclosing_actor = |byte_start: usize, byte_end: usize| -> Option<usize> {
+        let in_static = static_spans.iter().any(|&(s, e)| byte_start >= s && byte_end <= e);
+        if in_static {
+            None
+        } else {
+            actors
+                .iter()
+                .position(|a| byte_start >= a.body_start_byte && byte_end <= a.body_end_byte)
+        }
+    };
+
+    while i < tokens.len() {
+        // 1. ClusterSharding: `ClusterSharding.get(system).start(...)` / `ClusterSharding(system).start(...)` / `startProxy(...)` / `shardRegion(...)`
+        if tokens[i].is_ident() && tokens[i].text == "ClusterSharding" {
+            let mut cur = i + 1;
+            if tokens.get(cur).map(|t| t.text) == Some(".")
+                && tokens.get(cur + 1).is_some_and(|t| t.is_ident() && t.text == "get")
+                && tokens.get(cur + 2).map(|t| t.text) == Some("(")
+                && let Some(c) = matching_delimiter(tokens, cur + 2, "(", ")")
+            {
+                cur = c + 1;
+            } else if tokens.get(cur).map(|t| t.text) == Some("(")
+                && let Some(c) = matching_delimiter(tokens, cur, "(", ")")
+            {
+                cur = c + 1;
+            }
+
+            if tokens.get(cur).map(|t| t.text) == Some(".")
+                && let Some(method_tok) = tokens.get(cur + 1).filter(|t| t.is_ident())
+                && tokens.get(cur + 2).map(|t| t.text) == Some("(")
+                && let Some(close) = matching_delimiter(tokens, cur + 2, "(", ")")
+            {
+                let args = split_top_level_args(&tokens[cur + 3..close]);
+                match method_tok.text {
+                    "start" | "startProxy" => {
+                        let is_proxy = method_tok.text == "startProxy";
+                        let type_arg = find_named_or_positional_arg(&args, "typeName", 0);
+                        let shard_type_name =
+                            type_arg.and_then(|a| extract_string_or_const(a, text, string_constants));
+                        let props_arg = if is_proxy {
+                            None
+                        } else {
+                            find_named_or_positional_arg(&args, "entityProps", 1)
+                        };
+                        let (actor_class_name, target_range, factory_method_name, factory_range) = props_arg
+                            .map(|a| {
+                                resolve_props_expr_tokens(
+                                    a,
+                                    lang,
+                                    props_factories,
+                                    &local_props_vars,
+                                    positions,
+                                )
+                            })
+                            .unwrap_or((None, None, None, None));
+
+                        spawns.push(ActorSpawnCall {
+                            kind: SpawnKind::ClusterSharding,
+                            actor_class_name,
+                            factory_method_name,
+                            target_range,
+                            factory_range,
+                            call_range: positions.range(tokens[i].start, tokens[close].end),
+                            enclosing_actor_index: enclosing_actor(tokens[i].start, tokens[close].end),
+                            actor_name_arg: shard_type_name.clone(),
+                            shard_type_name,
+                            is_proxy,
+                        });
+                        i = close + 1;
+                        continue;
+                    }
+                    "shardRegion" => {
+                        if let Some(type_arg) = find_named_or_positional_arg(&args, "typeName", 0)
+                            && let Some(type_name) = extract_string_or_const(type_arg, text, string_constants)
+                        {
+                            let var_name = assigned_var_name(tokens, i);
+                            shard_regions.push(ShardRegionRef {
+                                type_name,
+                                var_name,
+                                range: positions.range(tokens[i].start, tokens[close].end),
+                            });
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. `context.actorOf(...)` / `getContext().actorOf(...)` / `system.actorOf(...)` / `actorOf(...)`
+        let actor_of_match = if tokens[i].is_ident()
+            && tokens[i].text == "actorOf"
+            && tokens.get(i + 1).map(|t| t.text) == Some("(")
+        {
+            let is_dot = i > 0 && tokens[i - 1].text == ".";
+            let recv = prev_receiver_ident(tokens, i);
+            let enc = enclosing_actor(tokens[i].start, tokens[i + 1].end);
+            let is_context = if is_dot {
+                matches!(recv, Some("context" | "getContext"))
+            } else {
+                enc.is_some()
+            };
+            Some((i, i + 1, is_context, enc))
+        } else {
+            None
+        };
+
+        if let Some((call_start_tok, open_idx, is_context, enc)) = actor_of_match
+            && let Some(close) = matching_delimiter(tokens, open_idx, "(", ")")
+        {
+            let args = split_top_level_args(&tokens[open_idx + 1..close]);
+            let props_arg = find_named_or_positional_arg(&args, "props", 0);
+            let name_arg = find_named_or_positional_arg(&args, "name", 1)
+                .and_then(|a| extract_string_or_const(a, text, string_constants));
+
+            let (mut actor_class_name, target_range, factory_method_name, factory_range) = props_arg
+                .map(|a| resolve_props_expr_tokens(a, lang, props_factories, &local_props_vars, positions))
+                .unwrap_or((None, None, None, None));
+
+            // If `actorOf(props())` calls an intra-file factory in the same Actor, fall back to factory target.
+            if actor_class_name.is_none()
+                && let Some(arg0) = props_arg
+                && let Some(first_ident) = arg0.first().filter(|t| t.is_ident())
+                && arg0.get(1).map(|t| t.text) == Some("(")
+                && let Some(fdecl) = props_factories.iter().find(|f| f.method_name == first_ident.clean_ident())
+            {
+                actor_class_name = fdecl.target_actor_name.clone();
+            }
+
+            let kind = if is_context && enc.is_some() {
+                SpawnKind::ContextChild
+            } else {
+                SpawnKind::SystemRoot
+            };
+            let span_start = find_receiver_chain_start(tokens, call_start_tok);
+            spawns.push(ActorSpawnCall {
+                kind,
+                actor_class_name,
+                factory_method_name,
+                target_range,
+                factory_range,
+                call_range: positions.range(tokens[span_start].start, tokens[close].end),
+                enclosing_actor_index: enc,
+                actor_name_arg: name_arg,
+                shard_type_name: None,
+                is_proxy: false,
+            });
+            i = close + 1;
+            continue;
+        }
+
+        // 3. Track `val p = Props.create(Target...)` for subsequent `actorOf(p)` resolution.
+        if tokens[i].is_ident()
+            && tokens[i].text == "Props"
+            && let Some(var_name) = assigned_var_name(tokens, i)
+        {
+            let end_hint = (i + 24).min(tokens.len());
+            let (name, _, _, _) =
+                resolve_props_expr_tokens(&tokens[i..end_hint], lang, props_factories, &[], positions);
+            if let Some(actor_name) = name {
+                upsert_local_var(&mut local_props_vars, var_name, actor_name);
+            }
+        }
+
+        // 4. Standalone factory call `WorkerActor.props(...)` / `WorkerActor.Companion.props(...)` / `ActorHelpers.createProps(WorkerActor.class, ...)`
+        if tokens[i].is_ident()
+            && is_upper_type_name(tokens[i].clean_ident())
+            && !matches!(tokens[i].clean_ident(), "Props" | "System" | "Properties" | "Config")
+            && !(i > 0 && tokens[i - 1].text == ".")
+            && let Some((recv_tok, method_tok, open_idx, close_idx)) =
+                match_factory_call_at(tokens, i, props_factories)
+        {
+            let call_inner = &tokens[open_idx + 1..close_idx];
+            // Check if a class literal is passed as an argument (e.g. `ActorHelpers.props(Worker.class, ...)`).
+            let (explicit_cls, explicit_range) = extract_any_class_literal(call_inner, lang, positions);
+            let target_name = explicit_cls.or_else(|| {
+                let rname = recv_tok.clean_ident();
+                props_factories
+                    .iter()
+                    .find(|f| f.owner_name == rname && f.method_name == method_tok.clean_ident())
+                    .and_then(|f| f.target_actor_name.clone())
+                    .or_else(|| Some(rname.to_owned()))
+            });
+            let target_range = explicit_range.unwrap_or_else(|| positions.range(recv_tok.start, recv_tok.end));
+            let factory_range = positions.range(method_tok.start, method_tok.end);
+            if let (Some(actor_name), Some(var_name)) = (&target_name, assigned_var_name(tokens, i)) {
+                upsert_local_var(&mut local_props_vars, var_name, actor_name.clone());
+            }
+            spawns.push(ActorSpawnCall {
+                kind: SpawnKind::FactoryCall,
+                actor_class_name: target_name,
+                factory_method_name: Some(method_tok.clean_ident().to_owned()),
+                target_range: Some(target_range),
+                factory_range: Some(factory_range),
+                call_range: positions.range(tokens[i].start, tokens[close_idx].end),
+                enclosing_actor_index: enclosing_actor(tokens[i].start, tokens[close_idx].end),
+                actor_name_arg: None,
+                shard_type_name: None,
+                is_proxy: false,
+            });
+            i = close_idx + 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    (spawns, shard_regions)
+}
+
+fn upsert_local_var(vars: &mut Vec<(String, String)>, name: String, actor: String) {
+    if let Some((_, existing)) = vars.iter_mut().find(|(k, _)| *k == name) {
+        *existing = actor;
+    } else {
+        vars.push((name, actor));
+    }
+}
+
+fn assigned_var_name(tokens: &[Token<'_>], expr_start_idx: usize) -> Option<String> {
+    if expr_start_idx < 2 || tokens[expr_start_idx - 1].text != "=" {
+        return None;
+    }
+    let lhs = tokens[expr_start_idx - 2];
+    if lhs.is_ident() {
+        return Some(lhs.clean_ident().to_owned());
+    }
+    // Kotlin/Scala typed var: `val p: Props = ...`
+    if expr_start_idx >= 4
+        && let Some(colon) = (expr_start_idx.saturating_sub(6)..expr_start_idx - 1)
+            .rev()
+            .find(|&k| tokens[k].text == ":")
+        && colon > 0
+        && tokens[colon - 1].is_ident()
+    {
+        return Some(tokens[colon - 1].clean_ident().to_owned());
+    }
+    None
+}
+
+fn find_receiver_chain_start(tokens: &[Token<'_>], method_idx: usize) -> usize {
+    if method_idx >= 2 && tokens[method_idx - 1].text == "." {
+        if tokens[method_idx - 2].text == ")"
+            && method_idx >= 4
+            && tokens[method_idx - 3].text == "("
+            && tokens[method_idx - 4].is_ident()
+        {
+            return method_idx - 4;
+        }
+        if tokens[method_idx - 2].is_ident() {
+            return method_idx - 2;
+        }
+    }
+    method_idx
+}
+
+fn find_named_or_positional_arg<'a>(
+    args: &'a [&'a [Token<'a>]],
+    named: &str,
+    pos: usize,
+) -> Option<&'a [Token<'a>]> {
+    for arg in args {
+        if arg.len() >= 3 && arg[0].is_ident() && arg[0].clean_ident() == named && arg[1].text == "=" {
+            return Some(&arg[2..]);
+        }
+    }
+    args.get(pos).copied()
+}
+
+fn extract_string_or_const(
+    arg: &[Token<'_>],
+    text: &str,
+    string_constants: &[StringConstant],
+) -> Option<String> {
+    if arg.len() == 1
+        && let TokenKind::StringLit { inner_start, inner_end } = arg[0].kind
+    {
+        return Some(text[inner_start..inner_end].to_owned());
+    }
+    if let Some(const_tok) = extract_const_ident(arg) {
+        let cname = const_tok.clean_ident();
+        if let Some(found) = string_constants.iter().find(|c| c.name == cname) {
+            return Some(found.value.clone());
+        }
+    }
+    None
+}
+
+fn match_factory_call_at<'a>(
+    tokens: &'a [Token<'a>],
+    start_idx: usize,
+    props_factories: &[PropsFactoryDecl],
+) -> Option<(Token<'a>, Token<'a>, usize, usize)> {
+    // Match `Receiver.props(...)`, `Receiver.Companion.props(...)`, or `pkg.Receiver.props(...)`.
+    let mut cur = start_idx;
+    let mut recv_tok = tokens[start_idx];
+    while tokens.get(cur + 1).map(|t| t.text) == Some(".")
+        && let Some(next) = tokens.get(cur + 2).filter(|t| t.is_ident())
+    {
+        if tokens.get(cur + 3).map(|t| t.text) == Some("(") {
+            let method = next.clean_ident();
+            let is_factory_name = matches!(method, "props" | "createProps" | "actorProps")
+                || props_factories
+                    .iter()
+                    .any(|f| f.method_name == method && (f.owner_name == recv_tok.clean_ident() || f.owner_name.is_empty()));
+            if is_factory_name
+                && let Some(close) = matching_delimiter(tokens, cur + 3, "(", ")")
+            {
+                return Some((recv_tok, *next, cur + 3, close));
+            }
+            return None;
+        }
+        if is_upper_type_name(next.clean_ident()) && next.clean_ident() != "Companion" {
+            recv_tok = *next;
+        }
+        cur += 2;
+    }
+    None
+}
+
+fn extract_any_class_literal(
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    positions: &mut Positions<'_>,
+) -> (Option<String>, Option<Range>) {
+    for arg in split_top_level_args(tokens) {
+        let (name, range) = extract_class_literal(arg, positions);
+        if name.is_some() {
+            return (name, range);
+        }
+        if lang == SourceLang::Scala {
+            let (sname, srange) = extract_scala_class_of(arg, positions);
+            if sname.is_some() {
+                return (sname, srange);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn resolve_props_expr_tokens(
+    expr: &[Token<'_>],
+    lang: SourceLang,
+    props_factories: &[PropsFactoryDecl],
+    local_props_vars: &[(String, String)],
+    positions: &mut Positions<'_>,
+) -> (Option<String>, Option<Range>, Option<String>, Option<Range>) {
+    if expr.is_empty() {
+        return (None, None, None, None);
+    }
+
+    // Direct `Props.create(...)` / `Props[...]` / `Props(...)`
+    let (direct_name, direct_range) = extract_target_from_props_tokens(expr, lang, positions);
+    if direct_name.is_some() {
+        return (direct_name, direct_range, None, None);
+    }
+
+    // Factory call `Worker.props(...)` / `Worker.Companion.props(...)`
+    for idx in 0..expr.len() {
+        if expr[idx].is_ident()
+            && is_upper_type_name(expr[idx].clean_ident())
+            && !matches!(expr[idx].clean_ident(), "Props" | "System" | "Properties" | "Config")
+            && let Some((recv_tok, method_tok, open_idx, close_idx)) =
+                match_factory_call_at(expr, idx, props_factories)
+        {
+            let inner = &expr[open_idx + 1..close_idx];
+            let (explicit_cls, explicit_range) = extract_any_class_literal(inner, lang, positions);
+            let target_name = explicit_cls.or_else(|| {
+                let rname = recv_tok.clean_ident();
+                props_factories
+                    .iter()
+                    .find(|f| f.owner_name == rname && f.method_name == method_tok.clean_ident())
+                    .and_then(|f| f.target_actor_name.clone())
+                    .or_else(|| Some(rname.to_owned()))
+            });
+            let target_range = explicit_range.unwrap_or_else(|| positions.range(recv_tok.start, recv_tok.end));
+            return (
+                target_name,
+                Some(target_range),
+                Some(method_tok.clean_ident().to_owned()),
+                Some(positions.range(method_tok.start, method_tok.end)),
+            );
+        }
+    }
+
+    // Local props variable `val p = ...; actorOf(p)`
+    if expr.len() == 1
+        && expr[0].is_ident()
+        && let Some((_, actor_name)) = local_props_vars.iter().rev().find(|(k, _)| k == expr[0].clean_ident())
+    {
+        return (
+            Some(actor_name.clone()),
+            Some(positions.range(expr[0].start, expr[0].end)),
+            None,
+            None,
+        );
+    }
+
+    (None, None, None, None)
+}
+
 fn scan_log_calls(text: &str, tokens: &[Token<'_>], positions: &mut Positions<'_>) -> Vec<LogCall> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -2127,5 +2931,51 @@ class PlayerActor : ShardManagedActor() {
             parsed.hocon_refs[0].const_name.as_deref(),
             Some("PLAYER_ACTOR_DISPATCHER")
         );
+        assert_eq!(parsed.props_factories.len(), 1);
+        assert_eq!(parsed.props_factories[0].owner_name, "PlayerActor");
+        assert_eq!(parsed.props_factories[0].method_name, "props");
+        assert_eq!(
+            parsed.props_factories[0].target_actor_name.as_deref(),
+            Some("PlayerActor")
+        );
+    }
+
+    #[test]
+    fn parses_factory_spawns_actor_of_and_cluster_sharding() {
+        let src = r#"package com.acme
+
+import org.apache.pekko.actor.{AbstractActor, ActorRef, ActorSystem, Props}
+import org.apache.pekko.cluster.sharding.ClusterSharding
+
+class SupervisorActor : AbstractActor() {
+    override fun createReceive(): Receive {
+        context.actorOf(WorkerActor.props("w1"), "worker-1")
+        val p = AuditActor.props()
+        context.actorOf(p, "audit")
+        return receiveBuilder().build()
+    }
+}
+
+fun boot(system: ActorSystem) {
+    ClusterSharding.get(system).start("Player", PlayerActor.props(), settings, extractor)
+    val region = ClusterSharding.get(system).shardRegion("Player")
+}
+"#;
+        let parsed = parse_source(src, SourceLang::Kotlin);
+        assert_eq!(parsed.spawn_calls.len(), 4);
+        assert_eq!(parsed.spawn_calls[0].kind, SpawnKind::ContextChild);
+        assert_eq!(parsed.spawn_calls[0].actor_class_name.as_deref(), Some("WorkerActor"));
+        assert_eq!(parsed.spawn_calls[0].actor_name_arg.as_deref(), Some("worker-1"));
+        assert_eq!(parsed.spawn_calls[1].kind, SpawnKind::FactoryCall);
+        assert_eq!(parsed.spawn_calls[1].actor_class_name.as_deref(), Some("AuditActor"));
+        assert_eq!(parsed.spawn_calls[2].kind, SpawnKind::ContextChild);
+        assert_eq!(parsed.spawn_calls[2].actor_class_name.as_deref(), Some("AuditActor"));
+        assert_eq!(parsed.spawn_calls[2].actor_name_arg.as_deref(), Some("audit"));
+        assert_eq!(parsed.spawn_calls[3].kind, SpawnKind::ClusterSharding);
+        assert_eq!(parsed.spawn_calls[3].actor_class_name.as_deref(), Some("PlayerActor"));
+        assert_eq!(parsed.spawn_calls[3].shard_type_name.as_deref(), Some("Player"));
+        assert_eq!(parsed.shard_regions.len(), 1);
+        assert_eq!(parsed.shard_regions[0].type_name, "Player");
+        assert_eq!(parsed.shard_regions[0].var_name.as_deref(), Some("region"));
     }
 }
