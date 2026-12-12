@@ -1,6 +1,6 @@
 //! Fast structural HOCON (`.conf`) parser and project configuration index.
 
-use crate::framework::{ALL_FRAMEWORKS, ActorFramework};
+use crate::framework::ALL_FRAMEWORKS;
 use crate::parser::Positions;
 use openidea_plugin::{Position, Project, Range};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,17 @@ pub fn is_builtin_dispatcher(key: &str) -> bool {
     BUILTIN_DISPATCHERS.contains(&key)
 }
 
+const BUILTIN_MAILBOXES: &[&str] = &[
+    "default-mailbox",
+    "akka.actor.default-mailbox",
+    "pekko.actor.default-mailbox",
+    "io.github.espen7.tapio.actor.default-mailbox",
+];
+
+pub fn is_builtin_mailbox(key: &str) -> bool {
+    BUILTIN_MAILBOXES.contains(&key)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoconEntry {
     pub full_key: String,
@@ -35,6 +46,7 @@ pub struct HoconEntry {
     pub value_range: Option<Range>,
     pub is_object: bool,
     pub looks_like_dispatcher: bool,
+    pub looks_like_mailbox: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,11 +73,20 @@ pub struct HoconDispatcherRef {
     pub range: Range,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoconRouterRef {
+    pub deployment_path: String,
+    pub router_type: String,
+    pub range: Range,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedHocon {
     pub entries: Vec<HoconEntry>,
     pub class_refs: Vec<HoconClassRef>,
     pub dispatcher_refs: Vec<HoconDispatcherRef>,
+    pub mailbox_refs: Vec<HoconDispatcherRef>,
+    pub router_refs: Vec<HoconRouterRef>,
     pub allow_java_serialization_off: bool,
     pub serialization_bound_types: Vec<String>,
 }
@@ -283,6 +304,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
 
         if next == Some("{") {
             let looks_like_dispatcher = raw_key.contains("dispatcher");
+            let looks_like_mailbox = raw_key.contains("mailbox");
             parsed.entries.push(HoconEntry {
                 full_key: full_key.clone(),
                 leaf_key: raw_key.clone(),
@@ -291,6 +313,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 value_range: None,
                 is_object: true,
                 looks_like_dispatcher,
+                looks_like_mailbox,
             });
             path_stack.push(raw_key);
             i += 2;
@@ -301,6 +324,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
             let after_op = tokens.get(i + 2);
             if after_op.is_some_and(|t| t.text == "{") {
                 let looks_like_dispatcher = raw_key.contains("dispatcher");
+                let looks_like_mailbox = raw_key.contains("mailbox");
                 parsed.entries.push(HoconEntry {
                     full_key: full_key.clone(),
                     leaf_key: raw_key.clone(),
@@ -309,6 +333,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                     value_range: None,
                     is_object: true,
                     looks_like_dispatcher,
+                    looks_like_mailbox,
                 });
                 path_stack.push(raw_key);
                 i += 3;
@@ -343,6 +368,15 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 parent.looks_like_dispatcher = true;
             }
 
+            // Detect mailbox section (`mailbox-type` / `mailbox-capacity` / `mailbox-push-timeout-time`).
+            if matches!(
+                raw_key.as_str(),
+                "mailbox-type" | "mailbox-capacity" | "mailbox-push-timeout-time"
+            ) && let Some(parent) = parsed.entries.iter_mut().rev().find(|e| e.is_object)
+            {
+                parent.looks_like_mailbox = true;
+            }
+
             record_semantics(
                 &path_stack,
                 &full_key,
@@ -361,6 +395,7 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 value_range,
                 is_object: false,
                 looks_like_dispatcher: false,
+                looks_like_mailbox: false,
             });
 
             i = val_end_idx;
@@ -457,14 +492,21 @@ fn record_semantics(
         });
     }
 
-    // 5. `router = "com.foo.CustomRouter"`
-    if raw_key == "router" && looks_like_fqn(val) {
-        parsed.class_refs.push(HoconClassRef {
-            fqn: val.to_owned(),
-            simple_name: val.rsplit('.').next().unwrap_or(val).to_owned(),
+    // 5. `router = round-robin-pool` / `router = "com.foo.CustomRouter"`
+    if raw_key == "router" && !val.is_empty() {
+        parsed.router_refs.push(HoconRouterRef {
+            deployment_path: parent_joined.clone(),
+            router_type: val.to_owned(),
             range: vrange,
-            context: HoconRefContext::Router,
         });
+        if looks_like_fqn(val) {
+            parsed.class_refs.push(HoconClassRef {
+                fqn: val.to_owned(),
+                simple_name: val.rsplit('.').next().unwrap_or(val).to_owned(),
+                range: vrange,
+                context: HoconRefContext::Router,
+            });
+        }
     }
 
     // 6. `provider = "com.foo.CustomRefProvider"` / `class = "com.foo.Foo"`
@@ -485,9 +527,15 @@ fn record_semantics(
         });
     }
 
-    // 7. `dispatcher = my-io-dispatcher`
+    // 7. `dispatcher = my-io-dispatcher` / `mailbox = custom-mailbox`
     if raw_key == "dispatcher" && !val.is_empty() {
         parsed.dispatcher_refs.push(HoconDispatcherRef {
+            key: val.to_owned(),
+            range: vrange,
+        });
+    }
+    if raw_key == "mailbox" && !val.is_empty() {
+        parsed.mailbox_refs.push(HoconDispatcherRef {
             key: val.to_owned(),
             range: vrange,
         });
@@ -512,17 +560,24 @@ pub fn looks_like_fqn(s: &str) -> bool {
 
 /// Whether `fqn` belongs to framework/JVM library packages rather than project sources.
 pub fn is_external_library_fqn(fqn: &str) -> bool {
-    let std_prefixes = ["java.", "javax.", "scala.", "kotlin."];
+    let std_prefixes = [
+        "java.",
+        "javax.",
+        "scala.",
+        "kotlin.",
+        "com.typesafe.",
+        "org.slf4j.",
+        "ch.qos.",
+        "io.netty.",
+        "nl.pragmasoft.",
+    ];
     if std_prefixes.iter().any(|p| fqn.starts_with(p)) {
         return true;
     }
     ALL_FRAMEWORKS.iter().any(|fw| {
         let prefix = format!("{}.", fw.base_package());
         fqn.starts_with(&prefix)
-    }) || matches!(
-        ActorFramework::Akka,
-        ActorFramework::Akka
-    ) && fqn.starts_with("com.typesafe.")
+    })
 }
 
 /// Aggregated HOCON view across all `.conf` files in a project, cached by `(root, generation)`.
@@ -533,6 +588,7 @@ pub struct ProjectHoconIndex {
     pub files: BTreeMap<String, ParsedHocon>,
     pub all_keys: BTreeSet<String>,
     pub dispatchers: BTreeSet<String>,
+    pub mailboxes: BTreeSet<String>,
     pub allow_java_serialization_off: bool,
     pub bound_types: BTreeSet<String>,
     pub bound_simple_names: BTreeSet<String>,
@@ -570,6 +626,10 @@ impl ProjectHoconIndex {
                     index.dispatchers.insert(entry.full_key.clone());
                     index.dispatchers.insert(entry.leaf_key.clone());
                 }
+                if entry.looks_like_mailbox {
+                    index.mailboxes.insert(entry.full_key.clone());
+                    index.mailboxes.insert(entry.leaf_key.clone());
+                }
             }
             index.files.insert(path, parsed);
         }
@@ -578,14 +638,17 @@ impl ProjectHoconIndex {
     }
 
     pub fn has_key(&self, key: &str) -> bool {
-        self.all_keys.contains(key) || self.dispatchers.contains(key)
+        self.all_keys.contains(key) || self.dispatchers.contains(key) || self.mailboxes.contains(key)
     }
 
     pub fn find_key_locations(&self, key: &str) -> Vec<(String, Range)> {
         let mut locs = Vec::new();
         for (path, parsed) in &self.files {
             for entry in &parsed.entries {
-                if entry.full_key == key || (entry.looks_like_dispatcher && entry.leaf_key == key) {
+                if entry.full_key == key
+                    || (entry.looks_like_dispatcher && entry.leaf_key == key)
+                    || (entry.looks_like_mailbox && entry.leaf_key == key)
+                {
                     locs.push((path.clone(), entry.key_range));
                 }
             }
@@ -598,15 +661,33 @@ impl ProjectHoconIndex {
     }
 }
 
+pub type CachedHelperRoles = Vec<(usize, String, crate::parser::HoconRefKind)>;
+
 #[derive(Default)]
 pub struct HoconCache {
     cached: Option<ProjectHoconIndex>,
+    meta_root: String,
+    meta_generation: u64,
+    helper_roles: BTreeMap<(String, String), Option<CachedHelperRoles>>,
+    const_values: BTreeMap<String, Option<String>>,
+    class_exists: BTreeMap<String, bool>,
 }
 
 impl HoconCache {
+    fn sync_meta(&mut self, root: &str, generation: u64) {
+        if self.meta_root != root || self.meta_generation != generation {
+            self.meta_root = root.to_owned();
+            self.meta_generation = generation;
+            self.helper_roles.clear();
+            self.const_values.clear();
+            self.class_exists.clear();
+        }
+    }
+
     pub fn get_or_refresh(&mut self, project: &Project) -> Option<&ProjectHoconIndex> {
         let root = project.root().ok()?;
         let generation = project.generation().unwrap_or(0);
+        self.sync_meta(&root, generation);
         let stale = self
             .cached
             .as_ref()
@@ -617,8 +698,52 @@ impl HoconCache {
         self.cached.as_ref()
     }
 
+    pub fn sync_project(&mut self, project: &Project) {
+        if let Ok(root) = project.root() {
+            let generation = project.generation().unwrap_or(0);
+            self.sync_meta(&root, generation);
+        }
+    }
+
+    pub fn get_helper_roles(
+        &self,
+        receiver: &str,
+        method: &str,
+    ) -> Option<&Option<CachedHelperRoles>> {
+        self.helper_roles
+            .get(&(receiver.to_owned(), method.to_owned()))
+    }
+
+    pub fn cache_helper_roles(
+        &mut self,
+        receiver: String,
+        method: String,
+        roles: Option<CachedHelperRoles>,
+    ) {
+        self.helper_roles.insert((receiver, method), roles);
+    }
+
+    pub fn get_const_value(&self, name: &str) -> Option<&Option<String>> {
+        self.const_values.get(name)
+    }
+
+    pub fn cache_const_value(&mut self, name: String, value: Option<String>) {
+        self.const_values.insert(name, value);
+    }
+
+    pub fn get_class_exists(&self, simple_name: &str) -> Option<bool> {
+        self.class_exists.get(simple_name).copied()
+    }
+
+    pub fn cache_class_exists(&mut self, simple_name: String, exists: bool) {
+        self.class_exists.insert(simple_name, exists);
+    }
+
     pub fn invalidate(&mut self) {
         self.cached = None;
+        self.helper_roles.clear();
+        self.const_values.clear();
+        self.class_exists.clear();
     }
 }
 

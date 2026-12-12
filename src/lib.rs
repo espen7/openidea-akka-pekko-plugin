@@ -7,17 +7,20 @@ pub mod framework;
 pub mod hocon;
 pub mod indexing;
 pub mod navigation;
+pub mod overview;
 pub mod parser;
 
 use openidea_plugin::diagnostics::{Diagnostic, DiagnosticsProvider};
 use openidea_plugin::indexing::{Document as IndexDocument, DocumentIndexer, Edges};
 use openidea_plugin::language_features::{Document as FeatureDocument, GutterAction, LanguageFeatures};
 use openidea_plugin::providers::{CodeAction, CompletionItem, Document, Providers};
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, Location, Plugin, Position, Range, register_plugin};
 
 #[derive(Default)]
 pub struct AkkaPekkoPlugin {
     hocon_cache: hocon::HoconCache,
+    overview: overview::ActorOverviewState,
 }
 
 impl Plugin for AkkaPekkoPlugin {
@@ -25,6 +28,12 @@ impl Plugin for AkkaPekkoPlugin {
         match id {
             navigation::CMD_SHOW_SPAWN_SITES => navigation::run_show_spawn_sites(ctx, arg),
             navigation::CMD_SHOW_HOCON_USAGES => navigation::run_show_hocon_usages(ctx, arg),
+            navigation::CMD_SHOW_BEHAVIOR_TRANSITIONS => {
+                navigation::run_show_behavior_transitions(ctx, arg)
+            }
+            navigation::CMD_SHOW_MESSAGE_SENDERS => navigation::run_show_message_senders(ctx, arg),
+            navigation::CMD_SHOW_MESSAGE_HANDLERS => navigation::run_show_message_handlers(ctx, arg),
+            overview::CMD_OPEN_ACTOR_OVERVIEW => overview::run_open_actor_overview(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -62,4 +71,26 @@ impl DocumentIndexer for AkkaPekkoPlugin {
     }
 }
 
-register_plugin!(AkkaPekkoPlugin, providers, diagnostics, language_features, indexing);
+impl Views for AkkaPekkoPlugin {
+    fn render(
+        &mut self,
+        view: &str,
+        viewport: Option<Viewport>,
+        ctx: &Invocation,
+    ) -> Result<View, Error> {
+        self.overview.render_view(view, viewport, ctx, &mut self.hocon_cache)
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        self.overview.handle_event(view, event, ctx)
+    }
+}
+
+register_plugin!(
+    AkkaPekkoPlugin,
+    providers,
+    diagnostics,
+    language_features,
+    indexing,
+    views
+);

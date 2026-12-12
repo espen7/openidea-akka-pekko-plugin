@@ -1,7 +1,7 @@
 //! Background document indexer publishing Actor/Type definitions, Props references, and HOCON edges.
 
 use crate::hocon::{is_hocon_document, parse_hocon};
-use crate::parser::{SourceLang, parse_source};
+use crate::parser::{EventOpKind, SourceLang, parse_source};
 use openidea_plugin::indexing::{Anchor, Document, Edges};
 
 pub fn index_document(doc: &Document) -> Edges {
@@ -50,11 +50,63 @@ pub fn index_document(doc: &Document) -> Edges {
         }
     }
 
+    for spawn in &parsed.spawn_calls {
+        if let (Some(name), Some(range)) = (&spawn.actor_class_name, spawn.target_range)
+            && !edges.references.iter().any(|r| r.range == range)
+        {
+            edges.references.push(Anchor {
+                key: format!("actor#{name}"),
+                range,
+            });
+        }
+    }
+
     for href in &parsed.hocon_refs {
         edges.references.push(Anchor {
             key: format!("hocon#{}", href.key),
             range: href.range,
         });
+    }
+
+    for st in &parsed.state_handlers {
+        let actor_name = parsed
+            .actors
+            .get(st.actor_index)
+            .map_or("", |a| a.name.as_str());
+        if !actor_name.is_empty() {
+            edges.definitions.push(Anchor {
+                key: format!("actor-state#{actor_name}#{}", st.name),
+                range: st.name_range,
+            });
+        }
+    }
+
+    for handler in &parsed.message_handlers {
+        edges.definitions.push(Anchor {
+            key: format!("msg-handler#{}", handler.message_type),
+            range: handler.type_range,
+        });
+    }
+
+    for send in &parsed.send_calls {
+        edges.definitions.push(Anchor {
+            key: format!("msg-send#{}", send.message_type),
+            range: send.range,
+        });
+    }
+
+    for op in &parsed.event_bus_ops {
+        match op.kind {
+            EventOpKind::Publish => edges.definitions.push(Anchor {
+                key: format!("msg-send#{}", op.event_type),
+                range: op.range,
+            }),
+            EventOpKind::Subscribe => edges.definitions.push(Anchor {
+                key: format!("msg-handler#{}", op.event_type),
+                range: op.range,
+            }),
+            EventOpKind::Unsubscribe => {}
+        }
     }
 
     edges

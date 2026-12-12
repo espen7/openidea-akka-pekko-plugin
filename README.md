@@ -23,16 +23,18 @@ Classic Actor and HOCON support for **Akka** and **Apache Pekko** across **Java*
   - Gutter icons on custom dispatchers and `serialization-bindings` in `.conf` files to jump to code usages (including constant-backed usages).
   - `akka-pekko/unregistered-serialization`: Warns when `allow-java-serialization = off` is configured and a message class without matching `serialization-bindings` (directly or via supertypes) is sent via `tell` / `ask` / `!`.
 
+### Milestone 2.5 — Factory Spawns, Custom `props(...)` Helpers & `become(...)`
+- **Factory, Sharding & Singleton Spawn Tracking**: Recognizes `context.actorOf(Xxx.props(...))`, `XxxActor.props()` / `createProps()` factories, `system.actorOf(...)`, `ClusterSharding.get(system).start(...)`, and `ClusterSingletonManager.props(...)` / `ClusterSingletonProxy.props(...)` registrations as spawn sites alongside direct `Props.create(...)`, with `⌘B` navigation to both the Actor class and factory method.
+- **Custom `props(...)` & Mailbox Resolution**: Supports `.withMailbox(...)`, HOCON mailbox sections/completions, and dispatcher/mailbox constant resolution in custom `props(...)` helper signatures (both positional and named arguments, same-file and cross-file).
+- **Classic `become(...)` Navigation**: `⌘B` and Gutter navigation between `context.become(state)` calls and `Receive` state handlers (`createReceive` / `fun state(): Receive` / `def state: Receive`), plus static diagnostics inside state handler bodies.
+
+### Milestone 3 — Cross-File Message Flow, EventStream & Actor Overview
+- **Cross-File Message Flow & EventStream/EventBus**: Bidirectional Gutter navigation and `DocumentIndexer` edges between `tell` / `tellNoSender` / `!` / `ask` / `?` / `eventStream.publish(...)` call sites and `receiveBuilder().match(...)` / `matchEquals(...)` / `instanceof` / `when is` / Scala `case` / `eventStream.subscribe(...)` handlers.
+- **Actor Overview Tool Window**: Right-sidebar **Akka & Pekko** panel (`Hierarchy` / `Flat` modes, `All Project` / `Current Module` / subproject `Scope` switcher) displaying `actorOf` parent-child trees, **Cluster Sharding** (`ShardRegion` entities, `shardRegion(...)` senders, `*Shard*` base Actors), **Cluster Singletons** (Manager ↔ Proxy ↔ Singleton Actor), **EventStream / EventBus** channels, lightweight **Routers** (`FromConfig`, `*Pool`, `*Group`, and `.conf` deployment routers), assigned dispatchers/mailboxes, handled/sent message protocols, and `become` states with click-to-jump navigation.
+
 ## Permissions
 
-- `project.read` (required, Low risk): Used only for read-only cross-file `Props` spawn search, `.conf` lookup, constant value resolution, and background `DocumentIndexer` indexing. No network, process execution, or filesystem write capabilities are requested.
-
-## TODO
-
-- **Factory-method spawn tracking**: Recognize `context.actorOf(Xxx.props(...))` / `XxxActor.props()` factory calls as spawn sites in addition to direct `Props.create(...)`.
-- **Custom `props(...)` helper & `become(...)` navigation**: Support dispatcher/mailbox constant resolution in custom helper signatures (e.g. `Worker.props(name, DISPATCHER, MAILBOX)`) and navigation across Classic `context.become(state)` behavior transitions.
-- **Cross-file message flow (M3)**: Bidirectional Gutter navigation and indexing between `tell` / `tellNoSender` / `!` / `ask` call sites and `receiveBuilder().match(...)` / `case msg: Msg =>` handlers.
-- **Actor overview Tool Window (M3)**: Project-wide panel listing Classic Actors, parent-child `actorOf` hierarchy, assigned dispatchers, and message protocols.
+- `project.read` (required, Low risk): Used only for read-only cross-file `Props`/factory spawn search, `.conf` lookup, constant value resolution, Actor Overview scanning, and background `DocumentIndexer` indexing. No network, process execution, or filesystem write capabilities are requested.
 
 ## Development
 

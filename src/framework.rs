@@ -185,7 +185,8 @@ pub fn detect_frameworks(imports: &[String], text: &str) -> DetectedFrameworks {
             || text.contains(&format!("{prefix}actor."))
             || text.contains(&format!("{prefix}persistence."))
             || text.contains(&format!("{prefix}event."))
-            || text.contains(&format!("{prefix}pattern."));
+            || text.contains(&format!("{prefix}pattern."))
+            || text.contains(&format!("{prefix}cluster."));
         if matched {
             found.push(fw);
         }

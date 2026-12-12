@@ -1,10 +1,12 @@
 //! Static Classic Actor & HOCON diagnostics for Java, Kotlin, Scala, and `.conf`.
 
 use crate::hocon::{
-    HoconCache, ProjectHoconIndex, is_builtin_dispatcher, is_external_library_fqn, is_hocon_document,
-    parse_hocon,
+    HoconCache, ProjectHoconIndex, is_builtin_dispatcher, is_builtin_mailbox,
+    is_external_library_fqn, is_hocon_document, parse_hocon,
 };
-use crate::navigation::project_of;
+use crate::navigation::{
+    is_type_symbol_kind, project_of, resolve_constant_value_fast, resolve_helper_arg_kind_fast,
+};
 use crate::parser::{HoconRefKind, ParsedFile, SourceLang, parse_source};
 use openidea_plugin::diagnostics::Diagnostic;
 use openidea_plugin::providers::Document;
@@ -20,14 +22,29 @@ pub const CODE_UNRESOLVED_HOCON_CLASS: &str = "akka-pekko/unresolved-hocon-class
 pub const CODE_UNREGISTERED_SERIALIZATION: &str = "akka-pekko/unregistered-serialization";
 
 pub fn analyze_document(doc: &Document, hocon_cache: &mut HoconCache) -> Vec<Diagnostic> {
-    let project = project_of(&doc.path);
-
     if is_hocon_document(&doc.path, &doc.language) {
-        let hocon_index = project
-            .as_ref()
-            .and_then(|p| hocon_cache.get_or_refresh(p))
-            .cloned();
-        return analyze_hocon_document(doc, hocon_index.as_ref(), project.as_ref());
+        let parsed = parse_hocon(&doc.text);
+        if parsed.dispatcher_refs.is_empty()
+            && parsed.mailbox_refs.is_empty()
+            && parsed.class_refs.is_empty()
+        {
+            return Vec::new();
+        }
+        let project = project_of(&doc.path);
+        let hocon_index = if !parsed.dispatcher_refs.is_empty() || !parsed.mailbox_refs.is_empty() {
+            project
+                .as_ref()
+                .and_then(|p| hocon_cache.get_or_refresh(p))
+                .cloned()
+        } else {
+            None
+        };
+        return analyze_hocon_parsed(
+            &parsed,
+            hocon_index.as_ref(),
+            project.as_ref(),
+            hocon_cache,
+        );
     }
 
     let Some(lang) = SourceLang::from_language_id(&doc.language).or_else(|| SourceLang::from_path(&doc.path))
@@ -35,10 +52,67 @@ pub fn analyze_document(doc: &Document, hocon_cache: &mut HoconCache) -> Vec<Dia
         return Vec::new();
     };
     let parsed = parse_source(&doc.text, lang);
+    let needs_project = !parsed.hocon_refs.is_empty()
+        || !parsed.props_helper_calls.is_empty()
+        || !parsed.send_calls.is_empty();
+    if !needs_project {
+        return collect_diagnostics_with_hocon(&parsed, None);
+    }
+
+    let project = project_of(&doc.path);
     let hocon_index = project
         .as_ref()
-        .and_then(|p| hocon_cache.get_or_refresh(p));
-    collect_diagnostics_with_hocon(&parsed, hocon_index)
+        .and_then(|p| hocon_cache.get_or_refresh(p))
+        .cloned();
+    let mut out = collect_diagnostics_with_hocon(&parsed, hocon_index.as_ref());
+
+    if let (Some(proj), Some(hocon_idx)) = (project.as_ref(), hocon_index.as_ref())
+        && !hocon_idx.files.is_empty()
+    {
+        for call in &parsed.props_helper_calls {
+            for arg in &call.args {
+                if arg.known_kind.is_some() {
+                    continue;
+                }
+                let Some(kind) = resolve_helper_arg_kind_fast(
+                    proj,
+                    hocon_cache,
+                    &parsed.props_factories,
+                    &call.receiver_name,
+                    &call.method_name,
+                    arg,
+                ) else {
+                    continue;
+                };
+                let resolved_key = if !arg.key.is_empty() {
+                    Some(arg.key.clone())
+                } else if let Some(cname) = &arg.const_name {
+                    resolve_constant_value_fast(proj, hocon_cache, &parsed.string_constants, cname)
+                } else {
+                    None
+                };
+                let Some(key) = resolved_key else {
+                    continue;
+                };
+                if key.is_empty() || is_builtin_for_kind(kind, &key) {
+                    continue;
+                }
+                if !hocon_idx.has_key(&key) {
+                    let what = hocon_kind_label(kind);
+                    out.push(
+                        Diagnostic::new(
+                            arg.range,
+                            Severity::Warning,
+                            format!("HOCON {what} `{key}` was not found in project `.conf` files"),
+                        )
+                        .code(CODE_MISSING_HOCON_KEY),
+                    );
+                }
+            }
+        }
+    }
+
+    out
 }
 
 pub fn collect_diagnostics(parsed: &ParsedFile) -> Vec<Diagnostic> {
@@ -162,14 +236,11 @@ pub fn collect_diagnostics_with_hocon(
             if href.key.is_empty() {
                 continue;
             }
-            if href.kind == HoconRefKind::Dispatcher && is_builtin_dispatcher(&href.key) {
+            if is_builtin_for_kind(href.kind, &href.key) {
                 continue;
             }
             if !hocon_idx.has_key(&href.key) {
-                let what = match href.kind {
-                    HoconRefKind::Dispatcher => "dispatcher",
-                    HoconRefKind::ConfigPath => "configuration key",
-                };
+                let what = hocon_kind_label(href.kind);
                 out.push(
                     Diagnostic::new(
                         href.range,
@@ -217,6 +288,16 @@ pub fn analyze_hocon_document(
     project: Option<&Project>,
 ) -> Vec<Diagnostic> {
     let parsed = parse_hocon(&doc.text);
+    let mut cache = HoconCache::default();
+    analyze_hocon_parsed(&parsed, hocon_index, project, &mut cache)
+}
+
+fn analyze_hocon_parsed(
+    parsed: &crate::hocon::ParsedHocon,
+    hocon_index: Option<&ProjectHoconIndex>,
+    project: Option<&Project>,
+    hocon_cache: &mut HoconCache,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 
     if let Some(idx) = hocon_index {
@@ -235,14 +316,30 @@ pub fn analyze_hocon_document(
                 );
             }
         }
+        for mref in &parsed.mailbox_refs {
+            if !is_builtin_mailbox(&mref.key) && !idx.has_key(&mref.key) {
+                out.push(
+                    Diagnostic::new(
+                        mref.range,
+                        Severity::Warning,
+                        format!(
+                            "Mailbox `{}` is not defined in project `.conf` files",
+                            mref.key
+                        ),
+                    )
+                    .code(CODE_MISSING_HOCON_KEY),
+                );
+            }
+        }
     }
 
     if let Some(proj) = project {
+        hocon_cache.sync_project(proj);
         for cref in &parsed.class_refs {
             if is_external_library_fqn(&cref.fqn) {
                 continue;
             }
-            if !class_exists_in_project(proj, &cref.simple_name) {
+            if !class_exists_in_project_fast(proj, hocon_cache, &cref.simple_name) {
                 out.push(
                     Diagnostic::new(
                         cref.range,
@@ -258,29 +355,38 @@ pub fn analyze_hocon_document(
     out
 }
 
-fn class_exists_in_project(project: &Project, simple_name: &str) -> bool {
-    if let Ok(syms) = project.symbols(simple_name, 20)
-        && syms
-            .iter()
-            .any(|s| s.name == simple_name && matches!(s.kind.as_str(), "class" | "interface" | "object" | "enum"))
-    {
-        return true;
+fn class_exists_in_project_fast(
+    project: &Project,
+    hocon_cache: &mut HoconCache,
+    simple_name: &str,
+) -> bool {
+    if let Some(cached) = hocon_cache.get_class_exists(simple_name) {
+        return cached;
     }
 
-    // Fallback text query for cases where the host symbol index is still empty or mock-driven.
-    let query = openidea_plugin::TextQuery {
-        pattern: simple_name.to_owned(),
-        regex: false,
-        case_sensitive: true,
-        whole_word: true,
-        include: vec![
-            "**/*.java".into(),
-            "**/*.kt".into(),
-            "**/*.scala".into(),
-        ],
-        exclude: vec![],
+    // Use the in-memory symbol index only; never run full-project text search on the 500ms edit path.
+    let exists = match project.symbols(simple_name, 20) {
+        Ok(syms) => syms
+            .iter()
+            .any(|s| s.name == simple_name && is_type_symbol_kind(&s.kind)),
+        Err(_) => true,
     };
-    project
-        .search_text(&query, 10)
-        .is_ok_and(|res| !res.matches.is_empty())
+    hocon_cache.cache_class_exists(simple_name.to_owned(), exists);
+    exists
+}
+
+fn is_builtin_for_kind(kind: HoconRefKind, key: &str) -> bool {
+    match kind {
+        HoconRefKind::Dispatcher => is_builtin_dispatcher(key),
+        HoconRefKind::Mailbox => is_builtin_mailbox(key),
+        HoconRefKind::ConfigPath => false,
+    }
+}
+
+fn hocon_kind_label(kind: HoconRefKind) -> &'static str {
+    match kind {
+        HoconRefKind::Dispatcher => "dispatcher",
+        HoconRefKind::Mailbox => "mailbox",
+        HoconRefKind::ConfigPath => "configuration key",
+    }
 }
