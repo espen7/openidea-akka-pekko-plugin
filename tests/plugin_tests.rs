@@ -1205,73 +1205,47 @@ fun startSharding(system: ActorSystem) {
     assert!(items.iter().any(|i| i.key == "group:hierarchy" && i.label == "Actor Hierarchy" && i.icon.as_deref() == Some("hierarchy")));
     assert!(items.iter().any(|i| i.key == "group:sharding" && i.label == "Cluster Sharding" && i.icon.as_deref() == Some("layers")));
     assert!(items.iter().any(|i| i.label == "SupervisorActor" && i.icon.as_deref() == Some("runnable-mark")));
-    assert!(items.iter().any(|i| i.label == "Shard: Player" && i.icon.as_deref() == Some("layers")));
-    assert!(items.iter().any(|i| i.label == "InventoryActor" && i.icon.as_deref() == Some("module") && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
+    assert!(items.iter().any(|i| i.label == "Player" && i.icon.as_deref() == Some("layers")));
+    assert!(items.iter().any(|i| i.label == "InventoryActor" && !i.expandable && i.icon.as_deref() == Some("module") && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
 
-    // 2. Expand Shard: Player -> expands PlayerActor -> expands Dispatchers -> activates dispatcher jump to `application.conf`.
-    let shard_key = items.iter().find(|i| i.label == "Shard: Player").unwrap().key.clone();
+    // 2. Clicking a leaf Shard Actor (`InventoryActor`) or parent Actor (`SupervisorActor`) jumps directly to class.
+    let inv_key = items.iter().find(|i| i.label == "InventoryActor").unwrap().key.clone();
+    plugin.handle("actors", ViewEvent::Activate(inv_key), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, sharding_path);
+
+    let sup_key = items.iter().find(|i| i.label == "SupervisorActor").unwrap().key.clone();
+    plugin.handle("actors", ViewEvent::Select(sup_key.clone()), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, supervisor_path);
+
+    // 3. Expand Shard `Player` -> shows `PlayerActor` as a direct leaf node (no verbose detail children).
+    let shard_key = items.iter().find(|i| i.label == "Player").unwrap().key.clone();
     plugin.handle("actors", ViewEvent::Expand(shard_key.clone()), &host.invocation()).unwrap();
     let view2 = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(items2) = view2.body else { panic!() };
-    let player_key = items2
+    let player_node = items2
         .iter()
         .find(|i| i.label == "PlayerActor" && i.parent.as_deref() == Some(&shard_key))
-        .expect("PlayerActor under Shard: Player")
-        .key
-        .clone();
+        .expect("PlayerActor under Player");
+    assert!(!player_node.expandable);
     assert!(items2.iter().any(|i| i.label == "Region Senders (1)" && i.parent.as_deref() == Some(&shard_key)));
+    let player_key = player_node.key.clone();
+    plugin.handle("actors", ViewEvent::Activate(player_key), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, sharding_path);
 
-    plugin.handle("actors", ViewEvent::Expand(player_key.clone()), &host.invocation()).unwrap();
+    // 4. Expand `SupervisorActor` -> shows child `WorkerActor` as a direct leaf node, no Dispatchers/Handles clutter.
+    plugin.handle("actors", ViewEvent::Expand(sup_key.clone()), &host.invocation()).unwrap();
     let view3 = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(items3) = view3.body else { panic!() };
-    let cfg_group = items3
-        .iter()
-        .find(|i| i.parent.as_deref() == Some(&player_key) && i.label.starts_with("Dispatchers"))
-        .expect("Dispatchers group")
-        .key
-        .clone();
-    plugin.handle("actors", ViewEvent::Expand(cfg_group.clone()), &host.invocation()).unwrap();
-    let view4 = plugin.render("actors", None, &host.invocation()).unwrap();
-    let Body::Tree(items4) = view4.body else { panic!() };
-    let disp_item = items4
-        .iter()
-        .find(|i| i.parent.as_deref() == Some(&cfg_group) && i.label == "player-dispatcher")
-        .expect("player-dispatcher node");
-    plugin.handle("actors", ViewEvent::Activate(disp_item.key.clone()), &host.invocation()).unwrap();
-    assert_eq!(host.opened_locations().last(), Some(&(conf_path.into(), 0, 0)));
-
-    // 3. Expand SupervisorActor -> WorkerActor -> Handles & States -> activate `DoWork` handler.
-    let sup_key = items4.iter().find(|i| i.label == "SupervisorActor").unwrap().key.clone();
-    plugin.handle("actors", ViewEvent::Expand(sup_key.clone()), &host.invocation()).unwrap();
-    let view5 = plugin.render("actors", None, &host.invocation()).unwrap();
-    let Body::Tree(items5) = view5.body else { panic!() };
-    let worker_key = items5
+    let worker_node = items3
         .iter()
         .find(|i| i.parent.as_deref() == Some(&sup_key) && i.label == "WorkerActor")
-        .expect("WorkerActor child")
-        .key
-        .clone();
-    plugin.handle("actors", ViewEvent::Expand(worker_key.clone()), &host.invocation()).unwrap();
-    let view6 = plugin.render("actors", None, &host.invocation()).unwrap();
-    let Body::Tree(items6) = view6.body else { panic!() };
-    let handles_group = items6
-        .iter()
-        .find(|i| i.parent.as_deref() == Some(&worker_key) && i.label.starts_with("Handles"))
-        .expect("Handles group")
-        .key
-        .clone();
-    plugin.handle("actors", ViewEvent::Expand(handles_group.clone()), &host.invocation()).unwrap();
-    let view7 = plugin.render("actors", None, &host.invocation()).unwrap();
-    let Body::Tree(items7) = view7.body else { panic!() };
-    let dowork_item = items7
-        .iter()
-        .find(|i| i.parent.as_deref() == Some(&handles_group) && i.label == "DoWork")
-        .expect("DoWork item");
-    plugin.handle("actors", ViewEvent::Activate(dowork_item.key.clone()), &host.invocation()).unwrap();
+        .expect("WorkerActor child");
+    assert!(!worker_node.expandable);
+    let worker_key = worker_node.key.clone();
+    plugin.handle("actors", ViewEvent::Activate(worker_key), &host.invocation()).unwrap();
     assert_eq!(host.opened_locations().last().unwrap().0, supervisor_path);
-    assert_eq!(host.opened_locations().last().unwrap().1, 23);
 
-    // 4. Toggle to Flat mode and refresh.
+    // 5. Toggle to Flat mode and refresh.
     plugin.handle("actors", ViewEvent::Button("toggle-mode".into()), &host.invocation()).unwrap();
     let flat_view = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(flat_items) = flat_view.body else { panic!() };
@@ -1321,7 +1295,7 @@ fun startSingleton(system: ActorSystem) {
     assert!(items.iter().any(|i| i.key == "group:singletons" && i.label == "Cluster Singletons"));
     let s_item = items
         .iter()
-        .find(|i| i.label == "Singleton: globalClock")
+        .find(|i| i.label == "GlobalClockActor" && i.detail.as_deref() == Some("globalClock"))
         .expect("Singleton node");
     let skey = s_item.key.clone();
 
@@ -1333,7 +1307,7 @@ fun startSingleton(system: ActorSystem) {
         .any(|i| i.parent.as_deref() == Some(&skey) && i.label == "GlobalClockActor"));
     let proxy_item = items2
         .iter()
-        .find(|i| i.parent.as_deref() == Some(&skey) && i.label == "Proxy: globalClockProxy")
+        .find(|i| i.parent.as_deref() == Some(&skey) && i.label == "globalClockProxy")
         .expect("linked proxy node");
     plugin.handle("actors", ViewEvent::Activate(proxy_item.key.clone()), &host.invocation()).unwrap();
     assert_eq!(host.opened_locations().last().unwrap().0, singleton_path);
@@ -1658,4 +1632,61 @@ object HelperCaller {
         .collect();
     assert_eq!(unresolved.len(), 1, "expected only MissingMsg flagged: {conf_diags:?}");
     assert!(unresolved[0].message.contains("MissingMsg"));
+}
+
+#[test]
+fn overview_detects_wrapper_sharding_and_distinct_qualified_singleton_proxies() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let path = "/proj/fc-home/src/main/kotlin/com/acme/ComHome.kt";
+    let src = r#"package com.acme
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, Props}
+import org.apache.pekko.cluster.singleton.ClusterSingletonProxy
+
+abstract class ShardManagedActor : AbstractActor()
+class Worker : AbstractActor() {
+    companion object { fun props(n: String): Props = Props.create(Worker::class.java) }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+class PlayerActor : ShardManagedActor() {
+    companion object { fun props(): Props = Props.create(PlayerActor::class.java) }
+    override fun preStart() { context.actorOf(Worker.props("db")) }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+fun boot(actorSystem: ActorSystem) {
+    startShardRegion(SlotEntityType.PLAYER, PlayerActor.props(), 1, 0.1)
+    val worldProxy = shardRef(SlotEntityType.WORLD)
+    val alliCoordinatorProxy = actorSystem.actorOf(
+        ClusterSingletonProxy.props(AlliCoordinatorRef.MANAGER_PATH, proxySettings),
+        AlliCoordinatorRef.PROXY_NAME,
+    )
+    val navCoordinatorProxy = actorSystem.actorOf(
+        ClusterSingletonProxy.props(NavCoordinatorRef.MANAGER_PATH, proxySettings),
+        NavCoordinatorRef.PROXY_NAME,
+    )
+}
+"#;
+    host.add_file("/proj/fc-home/build.gradle.kts", "");
+    host.add_file(path, src);
+    host.open_editor(path, "kotlin", src, &[]);
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let view = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items) = view.body else { panic!() };
+
+    assert!(items.iter().any(|i| {
+        i.label == "SlotEntityType.PLAYER" && i.detail.as_deref() == Some("ShardRegion -> PlayerActor")
+    }));
+    assert!(items.iter().any(|i| {
+        i.label == "SlotEntityType.WORLD" && i.detail.as_deref() == Some("ShardRegion Proxy")
+    }));
+    assert!(items.iter().any(|i| {
+        i.label == "AlliCoordinatorRef.PROXY_NAME"
+            && i.detail.as_deref() == Some("Proxy -> AlliCoordinatorRef.MANAGER_PATH")
+    }));
+    assert!(items.iter().any(|i| {
+        i.label == "NavCoordinatorRef.PROXY_NAME"
+            && i.detail.as_deref() == Some("Proxy -> NavCoordinatorRef.MANAGER_PATH")
+    }));
 }

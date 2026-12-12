@@ -1,11 +1,11 @@
 //! Project-wide Actor Overview Tool Window (`[[contributes.views]]`).
 
 use crate::framework::ActorKind;
-use crate::hocon::{HoconCache, ProjectHoconIndex};
-use crate::navigation::{find_helper_arg_kind, project_of, resolve_constant_value};
-use crate::parser::{EventOpKind, HoconRefKind, SendKind, SourceLang, SpawnKind, parse_source};
+use crate::hocon::HoconCache;
+use crate::navigation::project_of;
+use crate::parser::{EventOpKind, SendKind, SourceLang, SpawnKind, parse_source};
 use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent, Viewport};
-use openidea_plugin::{Error, Invocation, Location, PickItem, Position, Project, Range, host};
+use openidea_plugin::{Error, Invocation, Location, PickItem, Position, Project, host};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const VIEW_ACTORS: &str = "actors";
@@ -27,22 +27,9 @@ pub enum OverviewScope {
 }
 
 #[derive(Clone, Debug)]
-struct ConfigRefEntry {
-    kind: HoconRefKind,
-    key: String,
-    location: Location,
-}
-
-#[derive(Clone, Debug)]
 struct MessageEntry {
     message_type: String,
     detail: String,
-    location: Location,
-}
-
-#[derive(Clone, Debug)]
-struct StateEntry {
-    name: String,
     location: Location,
 }
 
@@ -62,11 +49,7 @@ struct OverviewActor {
     framework_label: &'static str,
     shard_base_hint: Option<String>,
     location: Location,
-    configs: Vec<ConfigRefEntry>,
     children: Vec<ChildEdge>,
-    handled_messages: Vec<MessageEntry>,
-    sent_messages: Vec<MessageEntry>,
-    states: Vec<StateEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -320,7 +303,7 @@ impl ActorOverviewState {
                 }
                 host::refresh_view(VIEW_ACTORS);
             }
-            ViewEvent::Activate(key) => {
+            ViewEvent::Select(key) | ViewEvent::Activate(key) => {
                 if let Some(loc) = self.node_locations.get(&key) {
                     host::open_location(&loc.path, loc.range.start.line, loc.range.start.character)?;
                 }
@@ -387,14 +370,14 @@ impl ActorOverviewState {
             let is_explicit_sharded = sharded_entity_names.contains(actor.name.as_str());
             let is_singleton = singleton_actor_names.contains(actor.name.as_str());
 
-            if is_singleton && !is_parent {
+            if is_explicit_sharded {
+                // Shown under its ShardRegion node in `Cluster Sharding`.
+            } else if is_singleton && !is_parent {
                 // Shown under `Cluster Singletons`.
+            } else if actor.shard_base_hint.is_some() && !is_root_spawn && !is_child {
+                sharding_fallback_actors.push(actor);
             } else if is_root_spawn || (is_parent && !is_child) {
                 hierarchy_roots.push(actor);
-            } else if is_explicit_sharded {
-                // Shown under its ShardRegion node in `Cluster Sharding`.
-            } else if actor.shard_base_hint.is_some() && !is_child {
-                sharding_fallback_actors.push(actor);
             } else if !is_child {
                 standalone_actors.push(actor);
             }
@@ -453,28 +436,40 @@ impl ActorOverviewState {
             if expanded {
                 for region in &overview.shard_regions {
                     let rkey = format!("shard:{}", region.id);
-                    let r_expanded = self.expanded_nodes.contains(&rkey);
+                    let ent_actor = region
+                        .entity_actor_name
+                        .as_deref()
+                        .and_then(|ent_name| overview.actors.iter().find(|a| a.name == ent_name));
+                    let has_children = ent_actor.is_some() || !region.region_senders.is_empty();
+                    let r_expanded = has_children && self.expanded_nodes.contains(&rkey);
                     self.node_locations
                         .insert(rkey.clone(), region.registration_location.clone());
 
+                    let label = if region.type_name == "ShardRegion" {
+                        region
+                            .entity_actor_name
+                            .as_deref()
+                            .unwrap_or("ShardRegion")
+                    } else {
+                        region.type_name.as_str()
+                    };
                     let detail = match (&region.entity_actor_name, region.is_proxy) {
                         (Some(ent), false) => format!("ShardRegion -> {ent}"),
                         (_, true) => "ShardRegion Proxy".to_owned(),
                         (None, false) => "ShardRegion".to_owned(),
                     };
                     let region_icon = if region.is_proxy { "symlink-mark" } else { "layers" };
-                    items.push(
-                        TreeItem::new(&rkey, &format!("Shard: {}", region.type_name))
-                            .parent(gkey)
-                            .icon(region_icon)
-                            .detail(&detail)
-                            .expandable(r_expanded),
-                    );
+                    let mut node = TreeItem::new(&rkey, label)
+                        .parent(gkey)
+                        .icon(region_icon)
+                        .detail(&detail);
+                    if has_children {
+                        node = node.expandable(r_expanded);
+                    }
+                    items.push(node);
 
                     if r_expanded {
-                        if let Some(ent_name) = &region.entity_actor_name
-                            && let Some(ent_actor) = overview.actors.iter().find(|a| a.name == *ent_name)
-                        {
+                        if let Some(ent_actor) = ent_actor {
                             let mut visited = BTreeSet::new();
                             self.push_actor_subtree(
                                 overview,
@@ -543,29 +538,33 @@ impl ActorOverviewState {
             if expanded {
                 for s in &overview.singletons {
                     let skey = format!("singleton:{}", s.id);
-                    let s_exp = self.expanded_nodes.contains(&skey);
+                    let linked_actor = s
+                        .actor_name
+                        .as_deref()
+                        .and_then(|act_name| overview.actors.iter().find(|a| a.name == act_name));
+                    let has_children = linked_actor.is_some() || !s.proxies.is_empty();
+                    let s_exp = has_children && self.expanded_nodes.contains(&skey);
                     self.node_locations.insert(skey.clone(), s.location.clone());
                     let label = s
+                        .actor_name
+                        .as_deref()
+                        .or(s.singleton_name.as_deref())
+                        .unwrap_or("ClusterSingleton");
+                    let detail = s
                         .singleton_name
                         .as_deref()
-                        .or(s.actor_name.as_deref())
-                        .unwrap_or("ClusterSingleton");
-                    let detail = match (&s.actor_name, &s.singleton_name) {
-                        (Some(act), Some(_)) => format!("Singleton -> {act}"),
-                        (Some(_), None) => "ClusterSingletonManager".to_owned(),
-                        _ => "ClusterSingleton".to_owned(),
-                    };
-                    items.push(
-                        TreeItem::new(&skey, &format!("Singleton: {label}"))
-                            .parent(gkey)
-                            .icon("star")
-                            .detail(&detail)
-                            .expandable(s_exp),
-                    );
+                        .filter(|name| Some(*name) != s.actor_name.as_deref())
+                        .unwrap_or("Singleton");
+                    let mut node = TreeItem::new(&skey, label)
+                        .parent(gkey)
+                        .icon("star")
+                        .detail(detail);
+                    if has_children {
+                        node = node.expandable(s_exp);
+                    }
+                    items.push(node);
                     if s_exp {
-                        if let Some(act_name) = &s.actor_name
-                            && let Some(act) = overview.actors.iter().find(|a| a.name == *act_name)
-                        {
+                        if let Some(act) = linked_actor {
                             let mut visited = BTreeSet::new();
                             self.push_actor_subtree(
                                 overview,
@@ -580,12 +579,12 @@ impl ActorOverviewState {
                         for (idx, p) in s.proxies.iter().enumerate() {
                             let pkey = format!("{skey}:proxy:{idx}");
                             self.node_locations.insert(pkey.clone(), p.location.clone());
-                            let plabel = p.proxy_name.as_deref().unwrap_or("ClusterSingletonProxy");
+                            let plabel = proxy_display_label(p);
                             items.push(
-                                TreeItem::new(&pkey, &format!("Proxy: {plabel}"))
+                                TreeItem::new(&pkey, &plabel)
                                     .parent(&skey)
                                     .icon("symlink-mark")
-                                    .detail(&p.singleton_path),
+                                    .detail(&format!("Proxy -> {}", p.singleton_path)),
                             );
                         }
                     }
@@ -593,12 +592,12 @@ impl ActorOverviewState {
                 for (idx, p) in overview.singleton_proxies.iter().enumerate() {
                     let pkey = format!("singleton-orphan-proxy:{idx}");
                     self.node_locations.insert(pkey.clone(), p.location.clone());
-                    let plabel = p.proxy_name.as_deref().unwrap_or("ClusterSingletonProxy");
+                    let plabel = proxy_display_label(p);
                     items.push(
-                        TreeItem::new(&pkey, &format!("Proxy: {plabel}"))
+                        TreeItem::new(&pkey, &plabel)
                             .parent(gkey)
                             .icon("symlink-mark")
-                            .detail(&p.singleton_path),
+                            .detail(&format!("Proxy -> {}", p.singleton_path)),
                     );
                 }
             }
@@ -726,33 +725,27 @@ impl ActorOverviewState {
         items: &mut Vec<TreeItem>,
     ) {
         let akey = format!("{prefix}:actor:{}", actor.id);
-        let has_details = !actor.children.is_empty()
-            || !actor.configs.is_empty()
-            || !actor.handled_messages.is_empty()
-            || !actor.sent_messages.is_empty()
-            || !actor.states.is_empty();
-        let expanded = has_details && self.expanded_nodes.contains(&akey);
+        let has_children = !actor.children.is_empty();
+        let expanded = has_children && self.expanded_nodes.contains(&akey);
 
         self.node_locations.insert(akey.clone(), actor.location.clone());
 
-        let mut detail_parts = vec![actor.framework_label.to_owned()];
-        if let Some(b) = badge {
-            detail_parts.push(b.to_owned());
+        let detail = if let Some(b) = badge {
+            format!("{} · {b}", actor.framework_label)
         } else if let Some(sb) = &actor.shard_base_hint {
-            detail_parts.push(sb.clone());
-        }
-        if let Some(cfg) = actor.configs.first() {
-            detail_parts.push(cfg.key.clone());
-        }
+            format!("{} · {sb}", actor.framework_label)
+        } else {
+            actor.framework_label.to_owned()
+        };
 
         let icon_name = actor_role_icon(actor, badge);
         let mut node = TreeItem::new(&akey, &actor.name)
             .icon(icon_name)
-            .detail(&detail_parts.join(" · "));
+            .detail(&detail);
         if let Some(p) = parent {
             node = node.parent(p);
         }
-        if has_details {
+        if has_children {
             node = node.expandable(expanded);
         }
         items.push(node);
@@ -761,7 +754,7 @@ impl ActorOverviewState {
             return;
         }
 
-        // 1. Child Actors (`context.actorOf`)
+        // Child Actors (`context.actorOf`)
         for (idx, edge) in actor.children.iter().enumerate() {
             if let Some(child_actor) = overview.actors.iter().find(|a| a.name == edge.child_name) {
                 let child_prefix = format!("{akey}:ch{idx}");
@@ -787,107 +780,6 @@ impl ActorOverviewState {
                         .icon("class")
                         .detail(detail),
                 );
-            }
-        }
-
-        // 2. Dispatchers & Mailboxes
-        if !actor.configs.is_empty() {
-            let cgroup = format!("{akey}:cfg");
-            let c_exp = self.expanded_nodes.contains(&cgroup);
-            items.push(
-                TreeItem::new(&cgroup, &format!("Dispatchers / Mailboxes ({})", actor.configs.len()))
-                    .parent(&akey)
-                    .icon("settings")
-                    .expandable(c_exp),
-            );
-            if c_exp {
-                for (idx, cfg) in actor.configs.iter().enumerate() {
-                    let item_key = format!("{cgroup}:{idx}");
-                    self.node_locations.insert(item_key.clone(), cfg.location.clone());
-                    let kind_str = match cfg.kind {
-                        HoconRefKind::Dispatcher => "dispatcher",
-                        HoconRefKind::Mailbox => "mailbox",
-                        HoconRefKind::ConfigPath => "config",
-                    };
-                    items.push(
-                        TreeItem::new(&item_key, &cfg.key)
-                            .parent(&cgroup)
-                            .icon("file-config")
-                            .detail(kind_str),
-                    );
-                }
-            }
-        }
-
-        // 3. Handled Messages
-        if !actor.handled_messages.is_empty() {
-            let hgroup = format!("{akey}:handles");
-            let h_exp = self.expanded_nodes.contains(&hgroup);
-            items.push(
-                TreeItem::new(&hgroup, &format!("Handles ({})", actor.handled_messages.len()))
-                    .parent(&akey)
-                    .icon("vcs-incoming")
-                    .expandable(h_exp),
-            );
-            if h_exp {
-                for (idx, msg) in actor.handled_messages.iter().enumerate() {
-                    let item_key = format!("{hgroup}:{idx}");
-                    self.node_locations.insert(item_key.clone(), msg.location.clone());
-                    items.push(
-                        TreeItem::new(&item_key, &msg.message_type)
-                            .parent(&hgroup)
-                            .icon("vcs-incoming")
-                            .detail(&msg.detail),
-                    );
-                }
-            }
-        }
-
-        // 4. Sent Messages
-        if !actor.sent_messages.is_empty() {
-            let sgroup = format!("{akey}:sends");
-            let s_exp = self.expanded_nodes.contains(&sgroup);
-            items.push(
-                TreeItem::new(&sgroup, &format!("Sends ({})", actor.sent_messages.len()))
-                    .parent(&akey)
-                    .icon("vcs-outgoing")
-                    .expandable(s_exp),
-            );
-            if s_exp {
-                for (idx, msg) in actor.sent_messages.iter().enumerate() {
-                    let item_key = format!("{sgroup}:{idx}");
-                    self.node_locations.insert(item_key.clone(), msg.location.clone());
-                    items.push(
-                        TreeItem::new(&item_key, &msg.message_type)
-                            .parent(&sgroup)
-                            .icon("vcs-outgoing")
-                            .detail(&msg.detail),
-                    );
-                }
-            }
-        }
-
-        // 5. Behavior States (`become`)
-        if !actor.states.is_empty() {
-            let stgroup = format!("{akey}:states");
-            let st_exp = self.expanded_nodes.contains(&stgroup);
-            items.push(
-                TreeItem::new(&stgroup, &format!("States ({})", actor.states.len()))
-                    .parent(&akey)
-                    .icon("tag")
-                    .expandable(st_exp),
-            );
-            if st_exp {
-                for (idx, st) in actor.states.iter().enumerate() {
-                    let item_key = format!("{stgroup}:{idx}");
-                    self.node_locations.insert(item_key.clone(), st.location.clone());
-                    items.push(
-                        TreeItem::new(&item_key, &st.name)
-                            .parent(&stgroup)
-                            .icon("function")
-                            .detail("become target"),
-                    );
-                }
             }
         }
 
@@ -917,8 +809,11 @@ impl ProjectActorOverview {
                 Some(dir) => format!("{dir}/**/*.{ext}"),
                 None => format!("**/*.{ext}"),
             };
-            if let Ok(found) = project.find_files(&pat, 500) {
+            if let Ok(found) = project.find_files(&pat, 2500) {
                 for p in found {
+                    if p.ends_with("build.gradle.kts") || p.ends_with("settings.gradle.kts") {
+                        continue;
+                    }
                     if let Some(dir) = &scope_dir {
                         let rel = relative_to_root(&p, &root);
                         if !(rel == *dir || rel.starts_with(&format!("{dir}/"))) {
@@ -937,6 +832,9 @@ impl ProjectActorOverview {
             let Ok(text) = project.read_file(&path) else {
                 continue;
             };
+            if !might_contain_actor_or_protocol(&text) {
+                continue;
+            }
             let Some(lang) = SourceLang::from_path(&path) else {
                 continue;
             };
@@ -1099,85 +997,6 @@ impl ProjectActorOverview {
                             .cloned()
                     });
 
-                let mut configs = Vec::new();
-                // Associate HOCON refs inside the Actor body OR its companion `props` factory.
-                let factory_line_ranges: Vec<(u32, u32)> = parsed
-                    .props_factories
-                    .iter()
-                    .filter(|f| {
-                        f.owner_name == actor.name
-                            || f.target_actor_name.as_deref() == Some(actor.name.as_str())
-                    })
-                    .map(|f| {
-                        (
-                            f.name_range.start.line,
-                            end_line_hint(&text, f.body_end_byte),
-                        )
-                    })
-                    .collect();
-
-                for href in &parsed.hocon_refs {
-                    if !matches!(href.kind, HoconRefKind::Dispatcher | HoconRefKind::Mailbox) {
-                        continue;
-                    }
-                    let in_actor = href.range.start.line >= actor.header_line
-                        && href.range.start.line <= end_line_hint(&text, actor.body_end_byte);
-                    let in_factory = factory_line_ranges
-                        .iter()
-                        .any(|&(s, e)| href.range.start.line >= s && href.range.start.line <= e);
-                    if in_actor || in_factory {
-                        let key = if !href.key.is_empty() {
-                            href.key.clone()
-                        } else if let Some(cname) = &href.const_name {
-                            resolve_constant_value(project, cname).unwrap_or_else(|| cname.clone())
-                        } else {
-                            continue;
-                        };
-                        let loc = resolve_hocon_or_code_loc(
-                            hocon_index.as_ref(),
-                            &key,
-                            &path,
-                            href.range,
-                        );
-                        if !configs.iter().any(|c: &ConfigRefEntry| c.key == key && c.kind == href.kind) {
-                            configs.push(ConfigRefEntry {
-                                kind: href.kind,
-                                key,
-                                location: loc,
-                            });
-                        }
-                    }
-                }
-
-                // Also resolve cross-file custom `props(...)` helper calls made from inside this Actor.
-                for call in &parsed.props_helper_calls {
-                    for arg in &call.args {
-                        let Some(kind) = find_helper_arg_kind(project, &call.receiver_name, &call.method_name, arg) else {
-                            continue;
-                        };
-                        let key = if !arg.key.is_empty() {
-                            arg.key.clone()
-                        } else if let Some(cname) = &arg.const_name {
-                            resolve_constant_value(project, cname).unwrap_or_else(|| cname.clone())
-                        } else {
-                            continue;
-                        };
-                        let in_actor = arg.range.start.line >= actor.header_line
-                            && arg.range.start.line <= end_line_hint(&text, actor.body_end_byte);
-                        if in_actor && !key.is_empty() {
-                            let loc = resolve_hocon_or_code_loc(
-                                hocon_index.as_ref(),
-                                &key,
-                                &path,
-                                arg.range,
-                            );
-                            if !configs.iter().any(|c: &ConfigRefEntry| c.key == key && c.kind == kind) {
-                                configs.push(ConfigRefEntry { kind, key, location: loc });
-                            }
-                        }
-                    }
-                }
-
                 let mut children = Vec::new();
                 for spawn in &parsed.spawn_calls {
                     if spawn.kind == SpawnKind::ContextChild
@@ -1195,84 +1014,6 @@ impl ProjectActorOverview {
                     }
                 }
 
-                let mut handled_messages: Vec<MessageEntry> = parsed
-                    .message_handlers
-                    .iter()
-                    .filter(|h| h.actor_index == actor_idx)
-                    .map(|h| MessageEntry {
-                        message_type: h.message_type.clone(),
-                        detail: format!("line {}", h.line + 1),
-                        location: Location {
-                            path: path.clone(),
-                            range: h.type_range,
-                        },
-                    })
-                    .collect();
-
-                for op in &parsed.event_bus_ops {
-                    if op.kind == EventOpKind::Subscribe
-                        && op.enclosing_actor_index == Some(actor_idx)
-                    {
-                        handled_messages.push(MessageEntry {
-                            message_type: op.event_type.clone(),
-                            detail: format!("subscribe ({}) · line {}", op.bus_kind, op.line + 1),
-                            location: Location {
-                                path: path.clone(),
-                                range: op.range,
-                            },
-                        });
-                    }
-                }
-
-                let mut sent_messages: Vec<MessageEntry> = parsed
-                    .send_calls
-                    .iter()
-                    .filter(|s| s.enclosing_actor_index == Some(actor_idx))
-                    .map(|s| {
-                        let target_info = s
-                            .target_ref_hint
-                            .as_deref()
-                            .map(|t| format!(" -> {t}"))
-                            .unwrap_or_default();
-                        MessageEntry {
-                            message_type: s.message_type.clone(),
-                            detail: format!("{}{target_info}", send_kind_label(s.kind)),
-                            location: Location {
-                                path: path.clone(),
-                                range: s.call_range,
-                            },
-                        }
-                    })
-                    .collect();
-
-                for op in &parsed.event_bus_ops {
-                    if op.kind == EventOpKind::Publish
-                        && op.enclosing_actor_index == Some(actor_idx)
-                    {
-                        sent_messages.push(MessageEntry {
-                            message_type: op.event_type.clone(),
-                            detail: format!("publish ({})", op.bus_kind),
-                            location: Location {
-                                path: path.clone(),
-                                range: op.call_range,
-                            },
-                        });
-                    }
-                }
-
-                let states: Vec<StateEntry> = parsed
-                    .state_handlers
-                    .iter()
-                    .filter(|st| st.actor_index == actor_idx)
-                    .map(|st| StateEntry {
-                        name: st.name.clone(),
-                        location: Location {
-                            path: path.clone(),
-                            range: st.name_range,
-                        },
-                    })
-                    .collect();
-
                 overview.actors.push(OverviewActor {
                     id,
                     name: actor.name.clone(),
@@ -1284,11 +1025,7 @@ impl ProjectActorOverview {
                         path: path.clone(),
                         range: actor.name_range,
                     },
-                    configs,
                     children,
-                    handled_messages,
-                    sent_messages,
-                    states,
                 });
             }
         }
@@ -1300,13 +1037,22 @@ impl ProjectActorOverview {
             }
         }
 
-        // Attach `ClusterSingletonProxy` sites onto matching `SingletonInfo` by manager path leaf name.
+        // Attach `ClusterSingletonProxy` sites onto matching `SingletonInfo` by manager path leaf name or qualifier.
         let mut unmatched_proxies = Vec::new();
         for proxy in overview.singleton_proxies.drain(..) {
             let leaf = proxy.singleton_path.rsplit('/').next().unwrap_or("");
+            let path_qual = proxy.singleton_path.split('.').next().filter(|_| proxy.singleton_path.contains('.'));
+            let name_qual = proxy
+                .proxy_name
+                .as_deref()
+                .and_then(|n| n.split('.').next().filter(|_| n.contains('.')));
             if let Some(target) = overview.singletons.iter_mut().find(|s| {
                 s.singleton_name.as_deref() == Some(leaf)
                     || s.actor_name.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(leaf))
+                    || s.singleton_name
+                        .as_deref()
+                        .and_then(|n| n.split('.').next().filter(|_| n.contains('.')))
+                        .is_some_and(|sq| Some(sq) == path_qual || Some(sq) == name_qual)
             }) {
                 target.proxies.push(proxy);
             } else {
@@ -1379,26 +1125,35 @@ fn send_kind_label(kind: SendKind) -> &'static str {
     }
 }
 
-fn resolve_hocon_or_code_loc(
-    hocon_index: Option<&ProjectHoconIndex>,
-    key: &str,
-    code_path: &str,
-    code_range: Range,
-) -> Location {
-    if let Some(idx) = hocon_index
-        && let Some((hpath, hrange)) = idx.find_key_locations(key).into_iter().next()
-    {
-        return Location { path: hpath, range: hrange };
+fn proxy_display_label(proxy: &SingletonProxyInfo) -> String {
+    if let Some(name) = &proxy.proxy_name {
+        return name.clone();
     }
-    Location {
-        path: code_path.to_owned(),
-        range: code_range,
-    }
+    let tail = proxy
+        .singleton_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&proxy.singleton_path);
+    tail.to_owned()
 }
 
-fn end_line_hint(text: &str, byte_offset: usize) -> u32 {
-    let clamped = byte_offset.min(text.len());
-    text[..clamped].bytes().filter(|&b| b == b'\n').count() as u32
+fn might_contain_actor_or_protocol(text: &str) -> bool {
+    text.contains("Actor")
+        || text.contains("Props")
+        || text.contains("props")
+        || text.contains("actorOf")
+        || text.contains("Shard")
+        || text.contains("shard")
+        || text.contains("Singleton")
+        || text.contains("eventStream")
+        || text.contains("EventBus")
+        || text.contains("eventBus")
+        || text.contains("FromConfig")
+        || text.contains("Pool")
+        || text.contains("Group")
+        || text.contains("createReceive")
+        || text.contains("onReceive")
 }
 
 fn relative_to_root<'a>(path: &'a str, root: &str) -> &'a str {
