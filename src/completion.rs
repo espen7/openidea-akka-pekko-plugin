@@ -1,22 +1,18 @@
 //! Completion for HOCON dispatcher/config keys in JVM code and class/dispatcher names in `.conf`.
 
 use crate::hocon::{HoconCache, is_hocon_document, parse_hocon};
-use crate::navigation::{find_helper_arg_kind, project_of};
+use crate::navigation::{project_of, resolve_helper_arg_kind_fast};
 use crate::parser::{HoconRefKind, SourceLang, parse_source};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document};
-use openidea_plugin::{Position, Project, Range};
+use openidea_plugin::{Position, Range};
 
 pub fn compute_completions(
     doc: &Document,
     at: Position,
     hocon_cache: &mut HoconCache,
 ) -> Vec<CompletionItem> {
-    let Some(project) = project_of(&doc.path) else {
-        return Vec::new();
-    };
-
     if is_hocon_document(&doc.path, &doc.language) {
-        return complete_in_hocon(doc, at, &project, hocon_cache);
+        return complete_in_hocon(doc, at, hocon_cache);
     }
 
     let Some(lang) = SourceLang::from_language_id(&doc.language).or_else(|| SourceLang::from_path(&doc.path))
@@ -24,21 +20,44 @@ pub fn compute_completions(
         return Vec::new();
     };
     let parsed = parse_source(&doc.text, lang);
-    let target = parsed
+
+    let direct = parsed
         .hocon_refs
         .iter()
         .find(|r| r.const_name.is_none() && contains_pos(r.range, at))
-        .map(|r| (r.kind, r.key.clone(), r.range))
-        .or_else(|| {
-            let (call, arg) = parsed.props_helper_calls.iter().find_map(|c| {
-                c.args
-                    .iter()
-                    .find(|a| a.const_name.is_none() && contains_pos(a.range, at))
-                    .map(|a| (c, a))
-            })?;
-            let kind = find_helper_arg_kind(&project, &call.receiver_name, &call.method_name, arg)?;
-            Some((kind, arg.key.clone(), arg.range))
-        });
+        .map(|r| (r.kind, r.key.clone(), r.range));
+
+    let helper_hit = if direct.is_none() {
+        parsed.props_helper_calls.iter().find_map(|c| {
+            c.args
+                .iter()
+                .find(|a| a.const_name.is_none() && contains_pos(a.range, at))
+                .map(|a| (c, a))
+        })
+    } else {
+        None
+    };
+
+    if direct.is_none() && helper_hit.is_none() {
+        return Vec::new();
+    }
+
+    let Some(project) = project_of(&doc.path) else {
+        return Vec::new();
+    };
+
+    let target = direct.or_else(|| {
+        let (call, arg) = helper_hit?;
+        let kind = resolve_helper_arg_kind_fast(
+            &project,
+            hocon_cache,
+            &parsed.props_factories,
+            &call.receiver_name,
+            &call.method_name,
+            arg,
+        )?;
+        Some((kind, arg.key.clone(), arg.range))
+    });
 
     let Some((ref_kind, prefix, replace_range)) = target else {
         return Vec::new();
@@ -87,17 +106,35 @@ pub fn compute_completions(
 fn complete_in_hocon(
     doc: &Document,
     at: Position,
-    project: &Project,
     hocon_cache: &mut HoconCache,
 ) -> Vec<CompletionItem> {
     let parsed = parse_hocon(&doc.text);
-    let mut items = Vec::new();
-
-    if let Some(dref) = parsed
+    let dref_hit = parsed
         .dispatcher_refs
         .iter()
-        .find(|d| contains_pos(d.range, at))
-        && let Some(index) = hocon_cache.get_or_refresh(project)
+        .find(|d| contains_pos(d.range, at));
+    let mref_hit = if dref_hit.is_none() {
+        parsed.mailbox_refs.iter().find(|m| contains_pos(m.range, at))
+    } else {
+        None
+    };
+    let cref_hit = if dref_hit.is_none() && mref_hit.is_none() {
+        parsed.class_refs.iter().find(|c| contains_pos(c.range, at))
+    } else {
+        None
+    };
+
+    if dref_hit.is_none() && mref_hit.is_none() && cref_hit.is_none() {
+        return Vec::new();
+    }
+
+    let Some(project) = project_of(&doc.path) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+
+    if let Some(dref) = dref_hit
+        && let Some(index) = hocon_cache.get_or_refresh(&project)
     {
         for key in &index.dispatchers {
             let mut item = CompletionItem::new(key, CompletionKind::Property);
@@ -108,11 +145,8 @@ fn complete_in_hocon(
         return items;
     }
 
-    if let Some(mref) = parsed
-        .mailbox_refs
-        .iter()
-        .find(|m| contains_pos(m.range, at))
-        && let Some(index) = hocon_cache.get_or_refresh(project)
+    if let Some(mref) = mref_hit
+        && let Some(index) = hocon_cache.get_or_refresh(&project)
     {
         for key in &index.mailboxes {
             let mut item = CompletionItem::new(key, CompletionKind::Property);
@@ -123,17 +157,7 @@ fn complete_in_hocon(
         return items;
     }
 
-    // Suggest project types inside `serialization-bindings { "<caret>" = ... }`.
-    if let Some(line) = doc.text.lines().nth(at.line as usize)
-        && let Ok(syms) = project.symbols("", 0)
-    {
-        let _ = (line, syms);
-    }
-
-    if let Some(cref) = parsed
-        .class_refs
-        .iter()
-        .find(|c| contains_pos(c.range, at))
+    if let Some(cref) = cref_hit
         && let Ok(syms) = project.symbols(&cref.simple_name, 50)
     {
         for s in syms {

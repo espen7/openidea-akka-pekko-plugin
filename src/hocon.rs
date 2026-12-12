@@ -1,6 +1,6 @@
 //! Fast structural HOCON (`.conf`) parser and project configuration index.
 
-use crate::framework::{ALL_FRAMEWORKS, ActorFramework};
+use crate::framework::ALL_FRAMEWORKS;
 use crate::parser::Positions;
 use openidea_plugin::{Position, Project, Range};
 use std::collections::{BTreeMap, BTreeSet};
@@ -560,17 +560,24 @@ pub fn looks_like_fqn(s: &str) -> bool {
 
 /// Whether `fqn` belongs to framework/JVM library packages rather than project sources.
 pub fn is_external_library_fqn(fqn: &str) -> bool {
-    let std_prefixes = ["java.", "javax.", "scala.", "kotlin."];
+    let std_prefixes = [
+        "java.",
+        "javax.",
+        "scala.",
+        "kotlin.",
+        "com.typesafe.",
+        "org.slf4j.",
+        "ch.qos.",
+        "io.netty.",
+        "nl.pragmasoft.",
+    ];
     if std_prefixes.iter().any(|p| fqn.starts_with(p)) {
         return true;
     }
     ALL_FRAMEWORKS.iter().any(|fw| {
         let prefix = format!("{}.", fw.base_package());
         fqn.starts_with(&prefix)
-    }) || matches!(
-        ActorFramework::Akka,
-        ActorFramework::Akka
-    ) && fqn.starts_with("com.typesafe.")
+    })
 }
 
 /// Aggregated HOCON view across all `.conf` files in a project, cached by `(root, generation)`.
@@ -654,15 +661,33 @@ impl ProjectHoconIndex {
     }
 }
 
+pub type CachedHelperRoles = Vec<(usize, String, crate::parser::HoconRefKind)>;
+
 #[derive(Default)]
 pub struct HoconCache {
     cached: Option<ProjectHoconIndex>,
+    meta_root: String,
+    meta_generation: u64,
+    helper_roles: BTreeMap<(String, String), Option<CachedHelperRoles>>,
+    const_values: BTreeMap<String, Option<String>>,
+    class_exists: BTreeMap<String, bool>,
 }
 
 impl HoconCache {
+    fn sync_meta(&mut self, root: &str, generation: u64) {
+        if self.meta_root != root || self.meta_generation != generation {
+            self.meta_root = root.to_owned();
+            self.meta_generation = generation;
+            self.helper_roles.clear();
+            self.const_values.clear();
+            self.class_exists.clear();
+        }
+    }
+
     pub fn get_or_refresh(&mut self, project: &Project) -> Option<&ProjectHoconIndex> {
         let root = project.root().ok()?;
         let generation = project.generation().unwrap_or(0);
+        self.sync_meta(&root, generation);
         let stale = self
             .cached
             .as_ref()
@@ -673,8 +698,52 @@ impl HoconCache {
         self.cached.as_ref()
     }
 
+    pub fn sync_project(&mut self, project: &Project) {
+        if let Ok(root) = project.root() {
+            let generation = project.generation().unwrap_or(0);
+            self.sync_meta(&root, generation);
+        }
+    }
+
+    pub fn get_helper_roles(
+        &self,
+        receiver: &str,
+        method: &str,
+    ) -> Option<&Option<CachedHelperRoles>> {
+        self.helper_roles
+            .get(&(receiver.to_owned(), method.to_owned()))
+    }
+
+    pub fn cache_helper_roles(
+        &mut self,
+        receiver: String,
+        method: String,
+        roles: Option<CachedHelperRoles>,
+    ) {
+        self.helper_roles.insert((receiver, method), roles);
+    }
+
+    pub fn get_const_value(&self, name: &str) -> Option<&Option<String>> {
+        self.const_values.get(name)
+    }
+
+    pub fn cache_const_value(&mut self, name: String, value: Option<String>) {
+        self.const_values.insert(name, value);
+    }
+
+    pub fn get_class_exists(&self, simple_name: &str) -> Option<bool> {
+        self.class_exists.get(simple_name).copied()
+    }
+
+    pub fn cache_class_exists(&mut self, simple_name: String, exists: bool) {
+        self.class_exists.insert(simple_name, exists);
+    }
+
     pub fn invalidate(&mut self) {
         self.cached = None;
+        self.helper_roles.clear();
+        self.const_values.clear();
+        self.class_exists.clear();
     }
 }
 

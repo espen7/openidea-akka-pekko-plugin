@@ -1565,3 +1565,88 @@ fun bootRouters(system: ActorSystem) {
     plugin.handle("actors", ViewEvent::Activate(conf_router.key.clone()), &host.invocation()).unwrap();
     assert_eq!(host.opened_locations().last().unwrap().0, conf_path);
 }
+
+#[test]
+fn edit_path_diagnostics_and_completion_never_run_text_search() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let conf_path = "/proj/src/main/resources/application.conf";
+    let conf_src = r#"my-disp {
+  type = Dispatcher
+  executor = "fork-join-executor"
+}
+
+pekko.actor.deployment {
+  /w {
+    dispatcher = my-disp
+  }
+}
+
+pekko.actor.serialization-bindings {
+  "com.acme.MissingMsg" = jackson-cbor
+  "nl.pragmasoft.pekko.sensors.PekkoSensorsExtension" = jackson-cbor
+}
+"#;
+    let plain_kt = "/proj/src/main/kotlin/com/acme/Plain.kt";
+    let plain_src = "package com.acme\ndata class Plain(val id: String)\n";
+
+    let pekko_kt = "/proj/src/main/kotlin/com/acme/HelperCaller.kt";
+    let pekko_src = r#"package com.acme
+import org.apache.pekko.actor.Props
+object HelperCaller {
+    fun build(): Props = ExternalHelper.props("worker", "missing-disp")
+}
+"#;
+
+    host.add_file(conf_path, conf_src);
+    host.add_file(plain_kt, plain_src);
+    host.add_file(pekko_kt, pekko_src);
+    host.set_symbols("/proj", vec![]);
+    host.on_search(|query, _| {
+        panic!("unexpected edit-path search_text call: {query:?}");
+    });
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. Plain JVM file returns immediately without hitting search_text.
+    let plain_diags = plugin.diagnostics(&Document {
+        path: plain_kt.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: plain_src.into(),
+    });
+    assert!(plain_diags.is_empty());
+
+    // 2. Helper caller in JVM file does not fall back to project-wide search_text.
+    let _ = plugin.diagnostics(&Document {
+        path: pekko_kt.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: pekko_src.into(),
+    });
+    let _ = plugin.completion(
+        &Document {
+            path: pekko_kt.into(),
+            language: "kotlin".into(),
+            version: 1,
+            text: pekko_src.into(),
+        },
+        Position::new(3, 10),
+        None,
+    );
+
+    // 3. `.conf` file checks symbols only (without search_text) and ignores external library FQCNs.
+    let conf_diags = plugin.diagnostics(&Document {
+        path: conf_path.into(),
+        language: "ini".into(),
+        version: 1,
+        text: conf_src.into(),
+    });
+    let unresolved: Vec<_> = conf_diags
+        .iter()
+        .filter(|d| d.code.as_deref() == Some(CODE_UNRESOLVED_HOCON_CLASS))
+        .collect();
+    assert_eq!(unresolved.len(), 1, "expected only MissingMsg flagged: {conf_diags:?}");
+    assert!(unresolved[0].message.contains("MissingMsg"));
+}

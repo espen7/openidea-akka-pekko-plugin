@@ -1,7 +1,10 @@
 //! Gutter navigation, Code <-> HOCON Go to Definition, and cross-file usage queries.
 
-use crate::hocon::{HoconCache, is_hocon_document, parse_hocon};
-use crate::parser::{EventOpKind, HoconRefKind, PropsHelperArg, SourceLang, parse_source};
+use crate::hocon::{CachedHelperRoles, HoconCache, is_hocon_document, parse_hocon};
+use crate::parser::{
+    EventOpKind, HoconRefKind, PropsFactoryDecl, PropsHelperArg, SourceLang, StringConstant,
+    parse_source,
+};
 use openidea_plugin::language_features::{Document as FeatureDocument, GutterAction};
 use openidea_plugin::providers::Document;
 use openidea_plugin::{
@@ -237,7 +240,8 @@ pub fn compute_definitions(
         let resolved_key = if !href.key.is_empty() {
             Some(href.key.clone())
         } else if let Some(const_name) = &href.const_name {
-            resolve_constant_value(&project, const_name)
+            find_local_const(&parsed.string_constants, const_name)
+                .or_else(|| resolve_constant_value(&project, const_name))
         } else {
             None
         };
@@ -264,7 +268,8 @@ pub fn compute_definitions(
         let resolved_key = if !arg.key.is_empty() {
             Some(arg.key.clone())
         } else if let Some(const_name) = &arg.const_name {
-            resolve_constant_value(&project, const_name)
+            find_local_const(&parsed.string_constants, const_name)
+                .or_else(|| resolve_constant_value(&project, const_name))
         } else {
             None
         };
@@ -851,6 +856,145 @@ pub fn find_message_handler_sites(project: &Project, msg_type: &str) -> Result<V
     Ok(sites)
 }
 
+pub fn is_type_symbol_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class" | "interface" | "object" | "enum" | "struct" | "trait" | "type-alias"
+    )
+}
+
+fn find_local_const(consts: &[StringConstant], name: &str) -> Option<String> {
+    consts.iter().find(|c| c.name == name).map(|c| c.value.clone())
+}
+
+fn match_param_role(roles: &CachedHelperRoles, arg: &PropsHelperArg) -> Option<HoconRefKind> {
+    if let Some(n) = arg.named_param.as_deref() {
+        roles.iter().find(|(_, pn, _)| pn == n).map(|(_, _, k)| *k)
+    } else {
+        roles
+            .iter()
+            .find(|(idx, _, _)| *idx == arg.index)
+            .map(|(_, _, k)| *k)
+    }
+}
+
+/// Fast edit-path helper parameter resolver (same-file + symbol index + cache, never scans text).
+pub fn resolve_helper_arg_kind_fast(
+    project: &Project,
+    hocon_cache: &mut HoconCache,
+    local_factories: &[PropsFactoryDecl],
+    receiver_name: &str,
+    method_name: &str,
+    arg: &PropsHelperArg,
+) -> Option<HoconRefKind> {
+    if arg.known_kind.is_some() {
+        return arg.known_kind;
+    }
+
+    for f in local_factories {
+        if f.method_name == method_name
+            && (f.owner_name == receiver_name
+                || f.target_actor_name.as_deref() == Some(receiver_name))
+            && let Some(kind) = match_param_role(&f.param_roles, arg)
+        {
+            return Some(kind);
+        }
+    }
+
+    hocon_cache.sync_project(project);
+    if let Some(cached) = hocon_cache.get_helper_roles(receiver_name, method_name) {
+        return cached.as_ref().and_then(|roles| match_param_role(roles, arg));
+    }
+
+    let mut found_roles: Option<CachedHelperRoles> = None;
+    if let Ok(symbols) = project.symbols(receiver_name, 20) {
+        let mut checked_paths = Vec::new();
+        for sym in symbols {
+            if sym.name == receiver_name
+                && is_type_symbol_kind(&sym.kind)
+                && !checked_paths.contains(&sym.location.path)
+            {
+                checked_paths.push(sym.location.path);
+                if checked_paths.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        'files: for path in checked_paths {
+            let Ok(text) = project.read_file(&path) else {
+                continue;
+            };
+            let Some(lang) = SourceLang::from_path(&path) else {
+                continue;
+            };
+            let parsed = parse_source(&text, lang);
+            for f in parsed.props_factories {
+                if f.method_name == method_name
+                    && (f.owner_name == receiver_name
+                        || f.target_actor_name.as_deref() == Some(receiver_name))
+                {
+                    found_roles = Some(f.param_roles);
+                    break 'files;
+                }
+            }
+        }
+    }
+
+    let res = found_roles.as_ref().and_then(|roles| match_param_role(roles, arg));
+    hocon_cache.cache_helper_roles(
+        receiver_name.to_owned(),
+        method_name.to_owned(),
+        found_roles,
+    );
+    res
+}
+
+/// Fast edit-path constant resolver (same-file + symbol index + cache, never scans text).
+pub fn resolve_constant_value_fast(
+    project: &Project,
+    hocon_cache: &mut HoconCache,
+    local_consts: &[StringConstant],
+    const_name: &str,
+) -> Option<String> {
+    if let Some(val) = find_local_const(local_consts, const_name) {
+        return Some(val);
+    }
+
+    hocon_cache.sync_project(project);
+    if let Some(cached) = hocon_cache.get_const_value(const_name) {
+        return cached.clone();
+    }
+
+    let mut found: Option<String> = None;
+    if let Ok(symbols) = project.symbols(const_name, 10) {
+        let mut checked_paths = Vec::new();
+        for sym in symbols {
+            if sym.name == const_name && !checked_paths.contains(&sym.location.path) {
+                checked_paths.push(sym.location.path);
+                if checked_paths.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        for path in checked_paths {
+            let Ok(text) = project.read_file(&path) else {
+                continue;
+            };
+            let Some(lang) = SourceLang::from_path(&path) else {
+                continue;
+            };
+            let parsed = parse_source(&text, lang);
+            if let Some(c) = parsed.string_constants.into_iter().find(|c| c.name == const_name) {
+                found = Some(c.value);
+                break;
+            }
+        }
+    }
+
+    hocon_cache.cache_const_value(const_name.to_owned(), found.clone());
+    found
+}
+
 pub fn find_helper_arg_kind(
     project: &Project,
     receiver_name: &str,
@@ -874,14 +1018,9 @@ pub fn find_helper_arg_kind(
             if f.method_name == method_name
                 && (f.owner_name == receiver_name
                     || f.target_actor_name.as_deref() == Some(receiver_name))
+                && let Some(kind) = match_param_role(&f.param_roles, arg)
             {
-                if let Some(n) = arg.named_param.as_deref() {
-                    if let Some((_, _, kind)) = f.param_roles.iter().find(|(_, pn, _)| pn == n) {
-                        return Some(*kind);
-                    }
-                } else if let Some((_, _, kind)) = f.param_roles.iter().find(|(idx, _, _)| *idx == arg.index) {
-                    return Some(*kind);
-                }
+                return Some(kind);
             }
         }
     }
@@ -924,6 +1063,30 @@ fn find_state_handler_in_project(project: &Project, state_name: &str) -> Vec<Loc
 }
 
 pub fn resolve_constant_value(project: &Project, const_name: &str) -> Option<String> {
+    if let Ok(symbols) = project.symbols(const_name, 10) {
+        let mut sym_paths = Vec::new();
+        for sym in symbols {
+            if sym.name == const_name && !sym_paths.contains(&sym.location.path) {
+                sym_paths.push(sym.location.path);
+                if sym_paths.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        for path in sym_paths {
+            let Ok(text) = project.read_file(&path) else {
+                continue;
+            };
+            let Some(lang) = SourceLang::from_path(&path) else {
+                continue;
+            };
+            let parsed = parse_source(&text, lang);
+            if let Some(found) = parsed.string_constants.into_iter().find(|c| c.name == const_name) {
+                return Some(found.value);
+            }
+        }
+    }
+
     let query = TextQuery {
         pattern: const_name.to_owned(),
         regex: false,
@@ -937,13 +1100,16 @@ pub fn resolve_constant_value(project: &Project, const_name: &str) -> Option<Str
         ],
         exclude: vec![],
     };
-    let search = project.search_text(&query, 50).ok()?;
+    let search = project.search_text(&query, 20).ok()?;
     let mut checked_files = Vec::new();
     for m in search.matches {
         if checked_files.contains(&m.location.path) {
             continue;
         }
         checked_files.push(m.location.path.clone());
+        if checked_files.len() > 5 {
+            break;
+        }
         let Ok(text) = project.read_file(&m.location.path) else {
             continue;
         };
@@ -1115,7 +1281,7 @@ fn find_type_definitions(project: &Project, type_name: &str, actors_only: bool) 
     if let Ok(symbols) = project.symbols(type_name, 50) {
         for sym in symbols {
             if sym.name == type_name
-                && matches!(sym.kind.as_str(), "class" | "interface" | "object" | "enum")
+                && is_type_symbol_kind(&sym.kind)
                 && !candidate_paths.contains(&sym.location.path)
             {
                 candidate_paths.push(sym.location.path);
@@ -1172,13 +1338,18 @@ fn find_type_definitions(project: &Project, type_name: &str, actors_only: bool) 
 }
 
 pub fn project_of(path: &str) -> Option<Project> {
-    host::projects().ok()?.into_iter().find(|p| {
-        p.root().is_ok_and(|root| {
-            path.strip_prefix(&root).is_some_and(|rest| {
+    host::projects()
+        .ok()?
+        .into_iter()
+        .filter_map(|p| {
+            let root = p.root().ok()?;
+            let matches = path.strip_prefix(&root).is_some_and(|rest| {
                 rest.is_empty() || root.ends_with(['/', '\\']) || rest.starts_with(['/', '\\'])
-            })
+            });
+            matches.then_some((root.len(), p))
         })
-    })
+        .min_by_key(|(len, _)| *len)
+        .map(|(_, p)| p)
 }
 
 fn parse_gutter_arg(arg: &str) -> Option<(String, u32, String, String)> {
