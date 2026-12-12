@@ -35,10 +35,10 @@ Branch: `develop` (branched from `master` at `v0.1.0`)
   - [x] Parse `eventStream.publish` / `subscribe` / `unsubscribe` & `EventBus` publish/subscribe
   - [x] Integrate with bidirectional Gutter navigation, `DocumentIndexer`, and Tool Window
   - [x] Tests & commit
-- [ ] **Phase 7 — Tool Window Subproject `Scope` Selector**:
-  - [ ] Auto-detect subprojects (`pom.xml` / `build.gradle*` / `build.sbt`) & add `Scope` toolbar switcher
-  - [ ] Update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
-  - [ ] Tests & commit
+- [x] **Phase 7 — Tool Window Subproject `Scope` Selector**:
+  - [x] Auto-detect subprojects (`pom.xml` / `build.gradle*` / `build.sbt`) & add `Scope` toolbar switcher
+  - [x] Update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
+  - [x] Tests & commit
 
 ## Notes
 - Last updated: 2026-12-11

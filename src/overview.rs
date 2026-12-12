@@ -5,7 +5,7 @@ use crate::hocon::{HoconCache, ProjectHoconIndex};
 use crate::navigation::{find_helper_arg_kind, project_of, resolve_constant_value};
 use crate::parser::{EventOpKind, HoconRefKind, SendKind, SourceLang, SpawnKind, parse_source};
 use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent, Viewport};
-use openidea_plugin::{Error, Invocation, Location, Position, Project, Range, host};
+use openidea_plugin::{Error, Invocation, Location, PickItem, Position, Project, Range, host};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const VIEW_ACTORS: &str = "actors";
@@ -16,6 +16,14 @@ pub enum OverviewMode {
     #[default]
     Hierarchy,
     Flat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum OverviewScope {
+    #[default]
+    AllProject,
+    CurrentModule,
+    Module(String),
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +105,7 @@ struct EventChannelInfo {
 pub struct ProjectActorOverview {
     root: String,
     generation: u64,
+    scope_dir: Option<String>,
     actors: Vec<OverviewActor>,
     system_roots: BTreeSet<String>,
     shard_regions: Vec<ShardRegionInfo>,
@@ -110,6 +119,7 @@ pub struct ActorOverviewState {
     cached: Option<ProjectActorOverview>,
     force_refresh: bool,
     mode: OverviewMode,
+    scope: OverviewScope,
     expanded_nodes: BTreeSet<String>,
     collapsed_groups: BTreeSet<String>,
     node_locations: HashMap<String, Location>,
@@ -120,6 +130,7 @@ impl ActorOverviewState {
         &mut self,
         project: &Project,
         hocon_cache: &mut HoconCache,
+        scope_dir: Option<String>,
     ) -> &ProjectActorOverview {
         let root = project.root().unwrap_or_default();
         let generation = project.generation().unwrap_or(0);
@@ -127,7 +138,7 @@ impl ActorOverviewState {
             || self
                 .cached
                 .as_ref()
-                .is_none_or(|c| c.root != root || c.generation != generation);
+                .is_none_or(|c| c.root != root || c.generation != generation || c.scope_dir != scope_dir);
 
         if stale {
             self.force_refresh = false;
@@ -136,6 +147,7 @@ impl ActorOverviewState {
                 hocon_cache,
                 generation,
                 root,
+                scope_dir,
             ));
         }
 
@@ -160,9 +172,20 @@ impl ActorOverviewState {
             return Ok(View::message("Open a project to inspect Classic Actors and Sharding."));
         };
 
+        let root = project.root().unwrap_or_default();
+        let editor_path = ctx.editor().map(|e| e.path());
+        let active_scope_dir = resolve_active_scope_dir(
+            &project,
+            &root,
+            &self.scope,
+            editor_path.as_deref(),
+        );
+
         // Ensure HOCON index is fresh before borrowing `self` for overview build.
         let _ = hocon_cache.get_or_refresh(&project);
-        let overview = self.get_or_build(&project, hocon_cache).clone();
+        let overview = self
+            .get_or_build(&project, hocon_cache, active_scope_dir.clone())
+            .clone();
 
         self.node_locations.clear();
         let items = self.build_tree_items(&overview);
@@ -170,6 +193,14 @@ impl ActorOverviewState {
         let mode_label = match self.mode {
             OverviewMode::Hierarchy => "View: Hierarchy",
             OverviewMode::Flat => "View: Flat",
+        };
+        let scope_label = match &self.scope {
+            OverviewScope::AllProject => "Scope: All".to_owned(),
+            OverviewScope::CurrentModule => match &active_scope_dir {
+                Some(m) => format!("Scope: {m} (Auto)"),
+                None => "Scope: Current (All)".to_owned(),
+            },
+            OverviewScope::Module(m) => format!("Scope: {m}"),
         };
 
         let total = overview.actors.len();
@@ -189,7 +220,7 @@ impl ActorOverviewState {
         };
 
         let body = if items.is_empty() {
-            Body::Message("No Classic Actors or Cluster Sharding registrations found in this project.".into())
+            Body::Message("No Classic Actors or Cluster Sharding registrations found in this scope.".into())
         } else {
             Body::Tree(items)
         };
@@ -197,10 +228,16 @@ impl ActorOverviewState {
         Ok(View::new(body)
             .button(Button::new("refresh", "Refresh").icon("refresh"))
             .button(Button::new("toggle-mode", mode_label))
+            .button(Button::new("scope", &scope_label))
             .status(&status))
     }
 
-    pub fn handle_event(&mut self, view: &str, event: ViewEvent) -> Result<(), Error> {
+    pub fn handle_event(
+        &mut self,
+        view: &str,
+        event: ViewEvent,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
         if view != VIEW_ACTORS {
             return Ok(());
         }
@@ -216,6 +253,38 @@ impl ActorOverviewState {
                     OverviewMode::Flat => OverviewMode::Hierarchy,
                 };
                 host::refresh_view(VIEW_ACTORS);
+            }
+            ViewEvent::Button(id) if id == "scope" => {
+                let Some(project) = ctx.project().or_else(|| {
+                    ctx.editor()
+                        .and_then(|e| project_of(&e.path()))
+                }) else {
+                    return Ok(());
+                };
+                let root = project.root().unwrap_or_default();
+                let modules = discover_modules(&project, &root);
+                let mut pick_items = vec![
+                    PickItem::new("all", "All Project")
+                        .description("Scan all modules in this workspace"),
+                    PickItem::new("current", "Current File Module")
+                        .description("Follow the active editor's subproject"),
+                ];
+                for m in &modules {
+                    pick_items.push(
+                        PickItem::new(&format!("mod:{m}"), m).description("Subproject directory"),
+                    );
+                }
+                if let Some(chosen) = host::pick("Actor Overview Scope", &pick_items)? {
+                    if chosen == "all" {
+                        self.scope = OverviewScope::AllProject;
+                    } else if chosen == "current" {
+                        self.scope = OverviewScope::CurrentModule;
+                    } else if let Some(m) = chosen.strip_prefix("mod:") {
+                        self.scope = OverviewScope::Module(m.to_owned());
+                    }
+                    self.force_refresh = true;
+                    host::refresh_view(VIEW_ACTORS);
+                }
             }
             ViewEvent::Expand(key) => {
                 if key.starts_with("group:") {
@@ -758,17 +827,30 @@ impl ProjectActorOverview {
         hocon_cache: &mut HoconCache,
         generation: u64,
         root: String,
+        scope_dir: Option<String>,
     ) -> Self {
         let mut overview = Self {
-            root,
+            root: root.clone(),
             generation,
+            scope_dir: scope_dir.clone(),
             ..Self::default()
         };
 
         let mut file_paths = BTreeSet::new();
-        for pat in ["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala"] {
-            if let Ok(found) = project.find_files(pat, 500) {
+        let exts = ["java", "kt", "kts", "scala"];
+        for ext in exts {
+            let pat = match &scope_dir {
+                Some(dir) => format!("{dir}/**/*.{ext}"),
+                None => format!("**/*.{ext}"),
+            };
+            if let Ok(found) = project.find_files(&pat, 500) {
                 for p in found {
+                    if let Some(dir) = &scope_dir {
+                        let rel = relative_to_root(&p, &root);
+                        if !(rel == *dir || rel.starts_with(&format!("{dir}/"))) {
+                            continue;
+                        }
+                    }
                     file_paths.insert(p);
                 }
             }
@@ -1177,6 +1259,69 @@ fn resolve_hocon_or_code_loc(
 fn end_line_hint(text: &str, byte_offset: usize) -> u32 {
     let clamped = byte_offset.min(text.len());
     text[..clamped].bytes().filter(|&b| b == b'\n').count() as u32
+}
+
+fn relative_to_root<'a>(path: &'a str, root: &str) -> &'a str {
+    path.strip_prefix(root)
+        .map(|r| r.trim_start_matches(['/', '\\']))
+        .unwrap_or_else(|| path.trim_start_matches(['/', '\\']))
+}
+
+fn discover_modules(project: &Project, root: &str) -> Vec<String> {
+    let mut modules = BTreeSet::new();
+    for pat in ["**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/build.sbt"] {
+        if let Ok(files) = project.find_files(pat, 100) {
+            for f in files {
+                let rel = relative_to_root(&f, root);
+                if let Some((dir, _file)) = rel.rsplit_once(['/', '\\'])
+                    && !dir.is_empty()
+                {
+                    modules.insert(dir.replace('\\', "/"));
+                }
+            }
+        }
+    }
+    if modules.is_empty() {
+        for pat in ["**/*.java", "**/*.kt", "**/*.scala"] {
+            if let Ok(files) = project.find_files(pat, 200) {
+                for f in files {
+                    let rel = relative_to_root(&f, root).replace('\\', "/");
+                    if let Some((prefix, _)) = rel.split_once("/src/")
+                        && !prefix.is_empty()
+                    {
+                        modules.insert(prefix.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    modules.into_iter().collect()
+}
+
+fn resolve_active_scope_dir(
+    project: &Project,
+    root: &str,
+    scope: &OverviewScope,
+    editor_path: Option<&str>,
+) -> Option<String> {
+    match scope {
+        OverviewScope::AllProject => None,
+        OverviewScope::Module(m) => Some(m.clone()),
+        OverviewScope::CurrentModule => {
+            let epath = editor_path?;
+            let rel = relative_to_root(epath, root).replace('\\', "/");
+            let modules = discover_modules(project, root);
+            let best = modules
+                .into_iter()
+                .filter(|m| rel == *m || rel.starts_with(&format!("{m}/")))
+                .max_by_key(|m| m.len());
+            best.or_else(|| {
+                rel.split_once("/src/")
+                    .map(|(prefix, _)| prefix.to_owned())
+                    .filter(|p| !p.is_empty())
+            })
+        }
+    }
 }
 
 #[allow(dead_code)]

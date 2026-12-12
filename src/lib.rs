@@ -81,8 +81,8 @@ impl Views for AkkaPekkoPlugin {
         self.overview.render_view(view, viewport, ctx, &mut self.hocon_cache)
     }
 
-    fn handle(&mut self, view: &str, event: ViewEvent, _ctx: &Invocation) -> Result<(), Error> {
-        self.overview.handle_event(view, event)
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        self.overview.handle_event(view, event, ctx)
     }
 }
 
