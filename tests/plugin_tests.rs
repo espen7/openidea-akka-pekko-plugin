@@ -1658,6 +1658,9 @@ class AlliCoordinatorActor : AbstractActor() {
     companion object { fun props(): Props = Props.create(AlliCoordinatorActor::class.java) }
     override fun createReceive(): Receive = receiveBuilder().build()
 }
+class MetricsActor : AbstractActor() {
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
 fun boot(actorSystem: ActorSystem) {
     startShardRegion(SlotEntityType.WORLD, WorldActor.props(), 1, 0.1)
     val playerProxy = shardRef(SlotEntityType.PLAYER)
@@ -1693,4 +1696,140 @@ fun boot(actorSystem: ActorSystem) {
     assert!(items.iter().all(|i| {
         !i.label.contains("SlotEntityType") && !i.label.contains("AlliCoordinatorRef")
     }));
+    assert!(items.iter().any(|i| i.key == "group:standalone" && i.label == "Other Actors"));
+}
+
+fn apply_utf16_edits(text: &str, edits: &[openidea_plugin::TextEdit]) -> String {
+    fn offset_of(text: &str, pos: Position) -> usize {
+        let mut line = 0u32;
+        let mut idx = 0usize;
+        for segment in text.split_inclusive('\n') {
+            if line == pos.line {
+                let mut col_u16 = 0u32;
+                for (b, ch) in segment.char_indices() {
+                    if col_u16 >= pos.character {
+                        return idx + b;
+                    }
+                    col_u16 += ch.len_utf16() as u32;
+                }
+                return idx + segment.len();
+            }
+            line += 1;
+            idx += segment.len();
+        }
+        text.len()
+    }
+
+    let mut indexed: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| (offset_of(text, e.range.start), offset_of(text, e.range.end), e.text.as_str()))
+        .collect();
+    indexed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = text.to_owned();
+    for (s, e, rep) in indexed {
+        out.replace_range(s..e, rep);
+    }
+    out
+}
+
+#[test]
+fn extract_reply_to_hoists_outside_block_callback_and_replaces_qualified_receiver() {
+    let _host = MockHost::install();
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. Block callback `{ getSender().tell(...); }`: `replyTo` must be hoisted BEFORE `CompletableFuture.supplyAsync`.
+    let block_path = "/proj/src/main/java/com/acme/BlockActor.java";
+    let block_src = r#"package com.acme;
+
+import akka.actor.AbstractActor;
+import java.util.concurrent.CompletableFuture;
+
+public class BlockActor extends AbstractActor {
+    @Override
+    public Receive createReceive() {
+        return receiveBuilder()
+            .match(String.class, msg -> {
+                CompletableFuture.supplyAsync(() -> msg).thenAccept(res -> {
+                    getSender().tell(res, getSelf());
+                });
+            })
+            .build();
+    }
+}
+"#;
+    let block_doc = Document {
+        path: block_path.into(),
+        language: "java".into(),
+        version: 1,
+        text: block_src.into(),
+    };
+    let diags = plugin.diagnostics(&block_doc);
+    let cap_diag = diags
+        .iter()
+        .find(|d| d.code.as_deref() == Some(CODE_SENDER_IN_ASYNC))
+        .expect("block callback sender diagnostic");
+    let actions = plugin.code_actions(&block_doc, cap_diag.range);
+    assert_eq!(actions.len(), 1);
+    let edited_block = apply_utf16_edits(block_src, &actions[0].edits[0].1);
+
+    let decl_pos = edited_block.find("final akka.actor.ActorRef replyTo = getSender();").expect("replyTo decl");
+    let async_pos = edited_block.find("CompletableFuture.supplyAsync").expect("async call");
+    assert!(decl_pos < async_pos, "replyTo must be hoisted before async call:\n{edited_block}");
+    assert!(edited_block.contains("replyTo.tell(res, getSelf());"));
+    assert!(!edited_block.contains("getSender().tell"));
+
+    let rechecked_block = plugin.diagnostics(&Document {
+        path: block_path.into(),
+        language: "java".into(),
+        version: 2,
+        text: edited_block,
+    });
+    assert!(
+        !rechecked_block.iter().any(|d| d.code.as_deref() == Some(CODE_SENDER_IN_ASYNC)),
+        "expected 0 sender-in-async diagnostics after quick fix: {rechecked_block:?}"
+    );
+
+    // 2. Qualified sender receiver `this.getSender()` / `getContext().sender()`: replaces entire qualified expression.
+    let qual_path = "/proj/src/main/java/com/acme/QualifiedActor.java";
+    let qual_src = r#"package com.acme;
+
+import akka.actor.AbstractActor;
+import java.util.concurrent.CompletableFuture;
+
+public class QualifiedActor extends AbstractActor {
+    @Override
+    public Receive createReceive() {
+        return receiveBuilder()
+            .match(String.class, msg -> {
+                CompletableFuture.supplyAsync(() -> msg).thenAccept(res -> this.getSender().tell(res, getSelf()));
+            })
+            .build();
+    }
+}
+"#;
+    let qual_doc = Document {
+        path: qual_path.into(),
+        language: "java".into(),
+        version: 1,
+        text: qual_src.into(),
+    };
+    let q_diags = plugin.diagnostics(&qual_doc);
+    let q_cap = q_diags
+        .iter()
+        .find(|d| d.code.as_deref() == Some(CODE_SENDER_IN_ASYNC))
+        .expect("qualified sender diagnostic");
+    let q_actions = plugin.code_actions(&qual_doc, q_cap.range);
+    let edited_qual = apply_utf16_edits(qual_src, &q_actions[0].edits[0].1);
+
+    assert!(edited_qual.contains("replyTo.tell(res, getSelf())"));
+    assert!(!edited_qual.contains("this.replyTo"), "must replace `this.` too:\n{edited_qual}");
+    assert!(!edited_qual.contains("this.getSender()"));
+    let rechecked_qual = plugin.diagnostics(&Document {
+        path: qual_path.into(),
+        language: "java".into(),
+        version: 2,
+        text: edited_qual,
+    });
+    assert!(!rechecked_qual.iter().any(|d| d.code.as_deref() == Some(CODE_SENDER_IN_ASYNC)));
 }

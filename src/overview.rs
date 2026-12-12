@@ -598,12 +598,12 @@ impl ActorOverviewState {
             }
         }
 
-        // Group 3: Standalone Actors
+        // Group 3: Other Actors
         if !standalone_actors.is_empty() {
             let gkey = "group:standalone";
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
-                TreeItem::new(gkey, "Standalone Actors")
+                TreeItem::new(gkey, "Other Actors")
                     .icon("folder")
                     .detail(&format!("{} actor(s)", standalone_actors.len()))
                     .expandable(expanded),

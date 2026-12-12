@@ -1166,6 +1166,7 @@ fn scan_actor_bodies(
         // Track paren-wrapped async calls like `.thenAccept(x -> { ... })` or `.thenAccept(x -> getSender().tell(...))`.
         let mut async_paren_stack: Vec<usize> = Vec::new();
         let mut paren_depth = 0usize;
+        let mut outer_async_tok: Option<usize> = None;
 
         let mut i = 0usize;
         while i < body.len() {
@@ -1183,6 +1184,9 @@ fn scan_actor_bodies(
                 while async_paren_stack.last().is_some_and(|&d| d == paren_depth) {
                     async_paren_stack.pop();
                     async_depth = async_depth.saturating_sub(1);
+                }
+                if async_depth == 0 {
+                    outer_async_tok = None;
                 }
                 paren_depth = paren_depth.saturating_sub(1);
                 i += 1;
@@ -1207,6 +1211,9 @@ fn scan_actor_bodies(
                         async_depth = async_depth.saturating_sub(1);
                     }
                 }
+                if async_depth == 0 {
+                    outer_async_tok = None;
+                }
                 i += 1;
                 continue;
             }
@@ -1225,12 +1232,18 @@ fn scan_actor_bodies(
             // Detect async callback entry (`CompletableFuture.supplyAsync(...)`, `.thenAccept(...)`, `Future { ... }`, etc.).
             if tok.is_ident() && is_async_call_site(body, i, lang, has_scala_future) {
                 if body.get(i + 1).map(|t| t.text) == Some("{") {
+                    if async_depth == 0 {
+                        outer_async_tok = Some(i);
+                    }
                     pending_brace_scope = Some(BraceScope::AsyncCallback);
                 } else if body.get(i + 1).map(|t| t.text) == Some("(") {
                     // Check if a custom executor (2+ args to supplyAsync/runAsync) is supplied.
                     let custom_executor = matches!(tok.text, "supplyAsync" | "runAsync")
                         && count_call_args(body, i + 1) >= 2;
                     if !custom_executor {
+                        if async_depth == 0 {
+                            outer_async_tok = Some(i);
+                        }
                         async_depth += 1;
                         async_paren_stack.push(paren_depth + 1);
                     }
@@ -1243,16 +1256,20 @@ fn scan_actor_bodies(
                 && i > 0
                 && body[i - 1].text == "new"
             {
+                if async_depth == 0 {
+                    outer_async_tok = Some(i - 1);
+                }
                 pending_brace_scope = Some(BraceScope::AsyncCallback);
             }
 
             // Check `sender()` / `getSender()` / Kotlin `sender` inside async callbacks.
             if async_depth > 0
-                && let Some((end_idx, call_text)) = match_sender_call(body, i, lang)
+                && let Some((start_idx, end_idx, call_text)) = match_sender_call(body, i, lang)
             {
-                let call_start = body[i].start;
+                let call_start = body[start_idx].start;
                 let call_end = body[end_idx].end;
-                let (stmt_offset, indent) = find_async_statement_start(text, body, i);
+                let anchor_idx = outer_async_tok.unwrap_or(start_idx);
+                let (stmt_offset, indent) = find_async_statement_start(text, body, anchor_idx);
                 sender_captures.push(SenderCapture {
                     actor_index: actor_idx,
                     call_range: positions.range(call_start, call_end),
@@ -1420,24 +1437,32 @@ fn count_call_args(body: &[Token<'_>], open_paren_idx: usize) -> usize {
     count
 }
 
-fn match_sender_call<'a>(body: &'a [Token<'a>], idx: usize, lang: SourceLang) -> Option<(usize, &'static str)> {
+fn match_sender_call<'a>(
+    body: &'a [Token<'a>],
+    idx: usize,
+    lang: SourceLang,
+) -> Option<(usize, usize, &'static str)> {
     let tok = body[idx];
     if !tok.is_ident() {
         return None;
     }
 
-    // Reject method/property declarations or `.sender` on unrelated objects.
-    if idx > 0 && body[idx - 1].text == "." {
-        let ok_recv = idx >= 2
-            && matches!(body[idx - 2].text, "this" | "context" | "getContext")
-            || (idx >= 4
-                && body[idx - 2].text == ")"
-                && body[idx - 3].text == "("
-                && matches!(body[idx - 4].text, "context" | "getContext"));
-        if !ok_recv {
+    // Reject method/property declarations or `.sender` on unrelated objects, and include valid receiver prefixes.
+    let start_idx = if idx > 0 && body[idx - 1].text == "." {
+        if idx >= 2 && matches!(body[idx - 2].text, "this" | "context" | "getContext") {
+            idx - 2
+        } else if idx >= 4
+            && body[idx - 2].text == ")"
+            && body[idx - 3].text == "("
+            && matches!(body[idx - 4].text, "context" | "getContext")
+        {
+            idx - 4
+        } else {
             return None;
         }
-    }
+    } else {
+        idx
+    };
     if idx > 0 && matches!(body[idx - 1].text, "val" | "var" | "def" | "fun") {
         return None;
     }
@@ -1447,7 +1472,7 @@ fn match_sender_call<'a>(body: &'a [Token<'a>], idx: usize, lang: SourceLang) ->
             if body.get(idx + 1).map(|t| t.text) == Some("(")
                 && body.get(idx + 2).map(|t| t.text) == Some(")")
             {
-                Some((idx + 2, "getSender()"))
+                Some((start_idx, idx + 2, "getSender()"))
             } else {
                 None
             }
@@ -1456,11 +1481,11 @@ fn match_sender_call<'a>(body: &'a [Token<'a>], idx: usize, lang: SourceLang) ->
             if body.get(idx + 1).map(|t| t.text) == Some("(")
                 && body.get(idx + 2).map(|t| t.text) == Some(")")
             {
-                Some((idx + 2, "sender()"))
+                Some((start_idx, idx + 2, "sender()"))
             } else if lang == SourceLang::Kotlin
                 && !matches!(body.get(idx + 1).map(|t| t.text), Some("(") | Some("=") | Some(":"))
             {
-                Some((idx, "sender"))
+                Some((start_idx, idx, "sender"))
             } else {
                 None
             }
@@ -1470,7 +1495,7 @@ fn match_sender_call<'a>(body: &'a [Token<'a>], idx: usize, lang: SourceLang) ->
 }
 
 fn find_async_statement_start(text: &str, body: &[Token<'_>], from_idx: usize) -> (usize, String) {
-    // Walk backward out of the current `{...}` / `(...)` async chain until we hit the statement start.
+    // Walk backward out of the enclosing async chain to the statement start in the handler scope.
     let mut brace_bal = 0isize;
     let mut paren_bal = 0isize;
     let mut k = from_idx;
@@ -1480,7 +1505,16 @@ fn find_async_statement_start(text: &str, body: &[Token<'_>], from_idx: usize) -
         k -= 1;
         let t = body[k].text;
         match t {
-            "}" => brace_bal += 1,
+            "}" => {
+                if brace_bal == 0
+                    && paren_bal == 0
+                    && body.get(k + 1).is_some_and(|next| next.text != ".")
+                {
+                    stmt_start_tok = k + 1;
+                    break;
+                }
+                brace_bal += 1;
+            }
             "{" => {
                 if brace_bal > 0 {
                     brace_bal -= 1;
@@ -1495,7 +1529,18 @@ fn find_async_statement_start(text: &str, body: &[Token<'_>], from_idx: usize) -
                 stmt_start_tok = k + 1;
                 break;
             }
-            _ => {}
+            _ => {
+                if brace_bal == 0
+                    && paren_bal == 0
+                    && let Some(next) = body.get(k + 1)
+                    && text[body[k].end..next.start].contains('\n')
+                    && !matches!(t, "." | "=" | "(" | "," | "+" | "->" | "=>")
+                    && !matches!(next.text, "." | "->")
+                {
+                    stmt_start_tok = k + 1;
+                    break;
+                }
+            }
         }
     }
 
