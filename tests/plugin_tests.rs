@@ -1202,11 +1202,11 @@ fun startSharding(system: ActorSystem) {
     let Body::Tree(items) = view.body else {
         panic!("expected tree body");
     };
-    assert!(items.iter().any(|i| i.key == "group:hierarchy" && i.label == "Actor Hierarchy"));
-    assert!(items.iter().any(|i| i.key == "group:sharding" && i.label == "Cluster Sharding"));
-    assert!(items.iter().any(|i| i.label == "SupervisorActor"));
-    assert!(items.iter().any(|i| i.label == "Shard: Player"));
-    assert!(items.iter().any(|i| i.label == "InventoryActor" && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
+    assert!(items.iter().any(|i| i.key == "group:hierarchy" && i.label == "Actor Hierarchy" && i.icon.as_deref() == Some("hierarchy")));
+    assert!(items.iter().any(|i| i.key == "group:sharding" && i.label == "Cluster Sharding" && i.icon.as_deref() == Some("layers")));
+    assert!(items.iter().any(|i| i.label == "SupervisorActor" && i.icon.as_deref() == Some("runnable-mark")));
+    assert!(items.iter().any(|i| i.label == "Shard: Player" && i.icon.as_deref() == Some("layers")));
+    assert!(items.iter().any(|i| i.label == "InventoryActor" && i.icon.as_deref() == Some("module") && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
 
     // 2. Expand Shard: Player -> expands PlayerActor -> expands Dispatchers -> activates dispatcher jump to `application.conf`.
     let shard_key = items.iter().find(|i| i.label == "Shard: Player").unwrap().key.clone();

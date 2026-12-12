@@ -42,6 +42,7 @@ Branch: `develop` (branched from `master` at `v0.1.0`)
 - [x] **Phase 8 — Lightweight Router Overview**:
   - [x] Detect `FromConfig`, `*Pool`, `*Group` & `.conf` deployment `router = ...`
   - [x] Show `Routers` group & router count in Tool Window status bar
+  - [x] Role-specific native IDE icons for hierarchy groups, Actor roles, proxies, events, and routers
   - [x] Tests & commit
 
 ## Notes

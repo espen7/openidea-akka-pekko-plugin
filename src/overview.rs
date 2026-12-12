@@ -415,18 +415,23 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Actor Hierarchy")
+                    .icon("hierarchy")
                     .detail(&format!("{} root(s)", hierarchy_roots.len()))
                     .expandable(expanded),
             );
             if expanded {
                 for root in &hierarchy_roots {
                     let mut visited = BTreeSet::new();
+                    let role = overview
+                        .system_roots
+                        .contains(&root.name)
+                        .then_some("Root");
                     self.push_actor_subtree(
                         overview,
                         root,
                         Some(gkey),
                         "hier",
-                        None,
+                        role,
                         &mut visited,
                         &mut items,
                     );
@@ -441,6 +446,7 @@ impl ActorOverviewState {
             let count = overview.shard_regions.len() + sharding_fallback_actors.len();
             items.push(
                 TreeItem::new(gkey, "Cluster Sharding")
+                    .icon("layers")
                     .detail(&format!("{count} shard(s)"))
                     .expandable(expanded),
             );
@@ -456,10 +462,11 @@ impl ActorOverviewState {
                         (_, true) => "ShardRegion Proxy".to_owned(),
                         (None, false) => "ShardRegion".to_owned(),
                     };
+                    let region_icon = if region.is_proxy { "symlink-mark" } else { "layers" };
                     items.push(
                         TreeItem::new(&rkey, &format!("Shard: {}", region.type_name))
                             .parent(gkey)
-                            .icon("icons/actor.svg")
+                            .icon(region_icon)
                             .detail(&detail)
                             .expandable(r_expanded),
                     );
@@ -488,6 +495,7 @@ impl ActorOverviewState {
                                     &format!("Region Senders ({})", region.region_senders.len()),
                                 )
                                 .parent(&rkey)
+                                .icon("vcs-outgoing")
                                 .expandable(s_exp),
                             );
                             if s_exp {
@@ -497,6 +505,7 @@ impl ActorOverviewState {
                                     items.push(
                                         TreeItem::new(&mkey, &msg.message_type)
                                             .parent(&skey)
+                                            .icon("vcs-outgoing")
                                             .detail(&msg.detail),
                                     );
                                 }
@@ -527,6 +536,7 @@ impl ActorOverviewState {
             let count = overview.singletons.len() + overview.singleton_proxies.len();
             items.push(
                 TreeItem::new(gkey, "Cluster Singletons")
+                    .icon("star")
                     .detail(&format!("{count} item(s)"))
                     .expandable(expanded),
             );
@@ -548,7 +558,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&skey, &format!("Singleton: {label}"))
                             .parent(gkey)
-                            .icon("icons/actor.svg")
+                            .icon("star")
                             .detail(&detail)
                             .expandable(s_exp),
                     );
@@ -574,6 +584,7 @@ impl ActorOverviewState {
                             items.push(
                                 TreeItem::new(&pkey, &format!("Proxy: {plabel}"))
                                     .parent(&skey)
+                                    .icon("symlink-mark")
                                     .detail(&p.singleton_path),
                             );
                         }
@@ -586,6 +597,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&pkey, &format!("Proxy: {plabel}"))
                             .parent(gkey)
+                            .icon("symlink-mark")
                             .detail(&p.singleton_path),
                     );
                 }
@@ -598,6 +610,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Standalone Actors")
+                    .icon("package")
                     .detail(&format!("{} actor(s)", standalone_actors.len()))
                     .expandable(expanded),
             );
@@ -623,6 +636,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "EventStream / EventBus")
+                    .icon("bell")
                     .detail(&format!("{} event(s)", overview.event_channels.len()))
                     .expandable(expanded),
             );
@@ -638,6 +652,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&ekey, event_type)
                             .parent(gkey)
+                            .icon("bell")
                             .detail(&detail)
                             .expandable(e_exp),
                     );
@@ -648,6 +663,7 @@ impl ActorOverviewState {
                             items.push(
                                 TreeItem::new(&pkey, &format!("Pub: {}", p.message_type))
                                     .parent(&ekey)
+                                    .icon("vcs-outgoing")
                                     .detail(&p.detail),
                             );
                         }
@@ -657,6 +673,7 @@ impl ActorOverviewState {
                             items.push(
                                 TreeItem::new(&skey, &format!("Sub: {}", s.message_type))
                                     .parent(&ekey)
+                                    .icon("vcs-incoming")
                                     .detail(&s.detail),
                             );
                         }
@@ -671,6 +688,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Routers")
+                    .icon("stream-trace")
                     .detail(&format!("{} router(s)", overview.routers.len()))
                     .expandable(expanded),
             );
@@ -678,10 +696,15 @@ impl ActorOverviewState {
                 for (idx, r) in overview.routers.iter().enumerate() {
                     let rkey = format!("router:{idx}");
                     self.node_locations.insert(rkey.clone(), r.location.clone());
+                    let r_icon = if r.detail.ends_with("(.conf)") {
+                        "file-config"
+                    } else {
+                        "stream-trace"
+                    };
                     items.push(
                         TreeItem::new(&rkey, &r.label)
                             .parent(gkey)
-                            .icon("icons/actor.svg")
+                            .icon(r_icon)
                             .detail(&r.detail),
                     );
                 }
@@ -722,8 +745,9 @@ impl ActorOverviewState {
             detail_parts.push(cfg.key.clone());
         }
 
+        let icon_name = actor_role_icon(actor, badge);
         let mut node = TreeItem::new(&akey, &actor.name)
-            .icon(actor.kind.marker_icon())
+            .icon(icon_name)
             .detail(&detail_parts.join(" · "));
         if let Some(p) = parent {
             node = node.parent(p);
@@ -760,7 +784,7 @@ impl ActorOverviewState {
                 items.push(
                     TreeItem::new(&ckey, &edge.child_name)
                         .parent(&akey)
-                        .icon("icons/actor.svg")
+                        .icon("class")
                         .detail(detail),
                 );
             }
@@ -773,6 +797,7 @@ impl ActorOverviewState {
             items.push(
                 TreeItem::new(&cgroup, &format!("Dispatchers / Mailboxes ({})", actor.configs.len()))
                     .parent(&akey)
+                    .icon("settings")
                     .expandable(c_exp),
             );
             if c_exp {
@@ -787,6 +812,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&item_key, &cfg.key)
                             .parent(&cgroup)
+                            .icon("file-config")
                             .detail(kind_str),
                     );
                 }
@@ -800,6 +826,7 @@ impl ActorOverviewState {
             items.push(
                 TreeItem::new(&hgroup, &format!("Handles ({})", actor.handled_messages.len()))
                     .parent(&akey)
+                    .icon("vcs-incoming")
                     .expandable(h_exp),
             );
             if h_exp {
@@ -809,6 +836,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&item_key, &msg.message_type)
                             .parent(&hgroup)
+                            .icon("vcs-incoming")
                             .detail(&msg.detail),
                     );
                 }
@@ -822,6 +850,7 @@ impl ActorOverviewState {
             items.push(
                 TreeItem::new(&sgroup, &format!("Sends ({})", actor.sent_messages.len()))
                     .parent(&akey)
+                    .icon("vcs-outgoing")
                     .expandable(s_exp),
             );
             if s_exp {
@@ -831,6 +860,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&item_key, &msg.message_type)
                             .parent(&sgroup)
+                            .icon("vcs-outgoing")
                             .detail(&msg.detail),
                     );
                 }
@@ -844,6 +874,7 @@ impl ActorOverviewState {
             items.push(
                 TreeItem::new(&stgroup, &format!("States ({})", actor.states.len()))
                     .parent(&akey)
+                    .icon("tag")
                     .expandable(st_exp),
             );
             if st_exp {
@@ -853,6 +884,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&item_key, &st.name)
                             .parent(&stgroup)
+                            .icon("function")
                             .detail("become target"),
                     );
                 }
@@ -1323,6 +1355,19 @@ pub fn run_open_actor_overview(ctx: &Invocation, _arg: Option<&str>) -> Result<O
     host::refresh_view(VIEW_ACTORS);
     host::reveal_view(VIEW_ACTORS)?;
     Ok(None)
+}
+
+fn actor_role_icon(actor: &OverviewActor, badge: Option<&str>) -> &'static str {
+    if actor.kind == ActorKind::PersistentActor {
+        return "database";
+    }
+    match badge {
+        Some("Root") => "runnable-mark",
+        Some("Entity") => "module",
+        Some("Singleton") => "star",
+        _ if actor.shard_base_hint.is_some() => "module",
+        _ => "class",
+    }
 }
 
 fn send_kind_label(kind: SendKind) -> &'static str {
