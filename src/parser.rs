@@ -458,10 +458,12 @@ pub enum SpawnKind {
     ContextChild,
     SystemRoot,
     ClusterSharding,
+    ClusterSingleton,
+    ClusterSingletonProxy,
     FactoryCall,
 }
 
-/// Spawn or sharding registration call (`actorOf`, `ClusterSharding.start`, `Xxx.props(...)`).
+/// Spawn or sharding registration call (`actorOf`, `ClusterSharding.start`, `ClusterSingletonManager.props`, `Xxx.props(...)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActorSpawnCall {
     pub kind: SpawnKind,
@@ -473,6 +475,7 @@ pub struct ActorSpawnCall {
     pub enclosing_actor_index: Option<usize>,
     pub actor_name_arg: Option<String>,
     pub shard_type_name: Option<String>,
+    pub singleton_path: Option<String>,
     pub is_proxy: bool,
 }
 
@@ -2122,6 +2125,7 @@ fn scan_spawn_calls(
                             enclosing_actor_index: enclosing_actor(tokens[i].start, tokens[close].end),
                             actor_name_arg: shard_type_name.clone(),
                             shard_type_name,
+                            singleton_path: None,
                             is_proxy,
                         });
                         i = close + 1;
@@ -2176,6 +2180,10 @@ fn scan_spawn_calls(
                 .map(|a| resolve_props_expr_tokens(a, lang, props_factories, &local_props_vars, positions))
                 .unwrap_or((None, None, None, None));
 
+            let (singleton_kind, singleton_path) = props_arg
+                .map(|a| detect_singleton_wrapper(a, text, string_constants))
+                .unwrap_or((None, None));
+
             // If `actorOf(props())` calls an intra-file factory in the same Actor, fall back to factory target.
             if actor_class_name.is_none()
                 && let Some(arg0) = props_arg
@@ -2186,11 +2194,14 @@ fn scan_spawn_calls(
                 actor_class_name = fdecl.target_actor_name.clone();
             }
 
-            let kind = if is_context && enc.is_some() {
+            let kind = if let Some(sk) = singleton_kind {
+                sk
+            } else if is_context && enc.is_some() {
                 SpawnKind::ContextChild
             } else {
                 SpawnKind::SystemRoot
             };
+            let is_proxy = kind == SpawnKind::ClusterSingletonProxy;
             let span_start = find_receiver_chain_start(tokens, call_start_tok);
             spawns.push(ActorSpawnCall {
                 kind,
@@ -2202,8 +2213,60 @@ fn scan_spawn_calls(
                 enclosing_actor_index: enc,
                 actor_name_arg: name_arg,
                 shard_type_name: None,
-                is_proxy: false,
+                singleton_path,
+                is_proxy,
             });
+            i = close + 1;
+            continue;
+        }
+
+        // 2b. Standalone `ClusterSingletonManager.props(...)` / `ClusterSingletonProxy.props(...)`
+        if tokens[i].is_ident()
+            && matches!(tokens[i].text, "ClusterSingletonManager" | "ClusterSingletonProxy")
+            && tokens.get(i + 1).map(|t| t.text) == Some(".")
+            && tokens.get(i + 2).is_some_and(|t| t.is_ident() && t.text == "props")
+            && tokens.get(i + 3).map(|t| t.text) == Some("(")
+            && let Some(close) = matching_delimiter(tokens, i + 3, "(", ")")
+        {
+            let args = split_top_level_args(&tokens[i + 4..close]);
+            if tokens[i].text == "ClusterSingletonManager" {
+                let props_arg = find_named_or_positional_arg(&args, "singletonProps", 0);
+                let (actor_class_name, target_range, factory_method_name, factory_range) = props_arg
+                    .map(|a| resolve_props_expr_tokens(a, lang, props_factories, &local_props_vars, positions))
+                    .unwrap_or((None, None, None, None));
+                if let (Some(actor_name), Some(var_name)) = (&actor_class_name, assigned_var_name(tokens, i)) {
+                    upsert_local_var(&mut local_props_vars, var_name, actor_name.clone());
+                }
+                spawns.push(ActorSpawnCall {
+                    kind: SpawnKind::ClusterSingleton,
+                    actor_class_name,
+                    factory_method_name,
+                    target_range,
+                    factory_range,
+                    call_range: positions.range(tokens[i].start, tokens[close].end),
+                    enclosing_actor_index: enclosing_actor(tokens[i].start, tokens[close].end),
+                    actor_name_arg: None,
+                    shard_type_name: None,
+                    singleton_path: None,
+                    is_proxy: false,
+                });
+            } else {
+                let path_arg = find_named_or_positional_arg(&args, "singletonManagerPath", 0);
+                let spath = path_arg.and_then(|a| extract_string_or_const(a, text, string_constants));
+                spawns.push(ActorSpawnCall {
+                    kind: SpawnKind::ClusterSingletonProxy,
+                    actor_class_name: None,
+                    factory_method_name: None,
+                    target_range: None,
+                    factory_range: None,
+                    call_range: positions.range(tokens[i].start, tokens[close].end),
+                    enclosing_actor_index: enclosing_actor(tokens[i].start, tokens[close].end),
+                    actor_name_arg: None,
+                    shard_type_name: None,
+                    singleton_path: spath,
+                    is_proxy: true,
+                });
+            }
             i = close + 1;
             continue;
         }
@@ -2224,7 +2287,10 @@ fn scan_spawn_calls(
         // 4. Standalone factory call `WorkerActor.props(...)` / `WorkerActor.Companion.props(...)` / `ActorHelpers.createProps(WorkerActor.class, ...)`
         if tokens[i].is_ident()
             && is_upper_type_name(tokens[i].clean_ident())
-            && !matches!(tokens[i].clean_ident(), "Props" | "System" | "Properties" | "Config")
+            && !matches!(
+                tokens[i].clean_ident(),
+                "Props" | "System" | "Properties" | "Config" | "ClusterSingletonManager" | "ClusterSingletonProxy"
+            )
             && !(i > 0 && tokens[i - 1].text == ".")
             && let Some((recv_tok, method_tok, open_idx, close_idx)) =
                 match_factory_call_at(tokens, i, props_factories)
@@ -2255,6 +2321,7 @@ fn scan_spawn_calls(
                 enclosing_actor_index: enclosing_actor(tokens[i].start, tokens[close_idx].end),
                 actor_name_arg: None,
                 shard_type_name: None,
+                singleton_path: None,
                 is_proxy: false,
             });
             i = close_idx + 1;
@@ -2396,6 +2463,31 @@ fn extract_any_class_literal(
     (None, None)
 }
 
+fn detect_singleton_wrapper(
+    expr: &[Token<'_>],
+    text: &str,
+    string_constants: &[StringConstant],
+) -> (Option<SpawnKind>, Option<String>) {
+    for (idx, tok) in expr.iter().enumerate() {
+        if tok.is_ident()
+            && matches!(tok.text, "ClusterSingletonManager" | "ClusterSingletonProxy")
+            && expr.get(idx + 1).map(|t| t.text) == Some(".")
+            && expr.get(idx + 2).is_some_and(|t| t.is_ident() && t.text == "props")
+            && expr.get(idx + 3).map(|t| t.text) == Some("(")
+            && let Some(close) = matching_delimiter(expr, idx + 3, "(", ")")
+        {
+            if tok.text == "ClusterSingletonManager" {
+                return (Some(SpawnKind::ClusterSingleton), None);
+            }
+            let args = split_top_level_args(&expr[idx + 4..close]);
+            let path = find_named_or_positional_arg(&args, "singletonManagerPath", 0)
+                .and_then(|a| extract_string_or_const(a, text, string_constants));
+            return (Some(SpawnKind::ClusterSingletonProxy), path);
+        }
+    }
+    (None, None)
+}
+
 fn resolve_props_expr_tokens(
     expr: &[Token<'_>],
     lang: SourceLang,
@@ -2405,6 +2497,32 @@ fn resolve_props_expr_tokens(
 ) -> (Option<String>, Option<Range>, Option<String>, Option<Range>) {
     if expr.is_empty() {
         return (None, None, None, None);
+    }
+
+    // Unwrap `ClusterSingletonManager.props(singletonProps, ...)` or ignore `ClusterSingletonProxy.props(...)`.
+    for (idx, tok) in expr.iter().enumerate() {
+        if tok.is_ident()
+            && matches!(tok.text, "ClusterSingletonManager" | "ClusterSingletonProxy")
+            && expr.get(idx + 1).map(|t| t.text) == Some(".")
+            && expr.get(idx + 2).is_some_and(|t| t.is_ident() && t.text == "props")
+            && expr.get(idx + 3).map(|t| t.text) == Some("(")
+            && let Some(close) = matching_delimiter(expr, idx + 3, "(", ")")
+        {
+            if tok.text == "ClusterSingletonProxy" {
+                return (None, None, None, None);
+            }
+            let args = split_top_level_args(&expr[idx + 4..close]);
+            if let Some(inner_props) = find_named_or_positional_arg(&args, "singletonProps", 0) {
+                return resolve_props_expr_tokens(
+                    inner_props,
+                    lang,
+                    props_factories,
+                    local_props_vars,
+                    positions,
+                );
+            }
+            return (None, None, None, None);
+        }
     }
 
     // Direct `Props.create(...)` / `Props[...]` / `Props(...)`
@@ -2556,7 +2674,10 @@ fn scan_props_helper_calls(
     while i < tokens.len() {
         if tokens[i].is_ident()
             && is_upper_type_name(tokens[i].clean_ident())
-            && !matches!(tokens[i].clean_ident(), "Props" | "System" | "Properties" | "Config")
+            && !matches!(
+                tokens[i].clean_ident(),
+                "Props" | "System" | "Properties" | "Config" | "ClusterSingletonManager" | "ClusterSingletonProxy"
+            )
             && !(i > 0 && tokens[i - 1].text == ".")
             && let Some((recv_tok, method_tok, open_idx, close_idx)) =
                 match_factory_call_at(tokens, i, props_factories)
@@ -4107,5 +4228,52 @@ class PingActor(peer: ActorRef) extends Actor {
         assert_eq!(sc.send_calls[0].kind, SendKind::Bang);
         assert_eq!(sc.send_calls[1].message_type, "Ping");
         assert_eq!(sc.send_calls[1].kind, SendKind::Ask);
+    }
+
+    #[test]
+    fn parses_cluster_singleton_manager_and_proxy() {
+        let src = r#"package com.acme
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, PoisonPill, Props}
+import org.apache.pekko.cluster.singleton.{ClusterSingletonManager, ClusterSingletonProxy}
+
+class GlobalSeqActor : AbstractActor() {
+    companion object {
+        fun props(): Props = Props.create(GlobalSeqActor::class.java)
+    }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+
+fun bootSingleton(system: ActorSystem) {
+    system.actorOf(
+        ClusterSingletonManager.props(
+            GlobalSeqActor.props(),
+            PoisonPill.getInstance(),
+            settings
+        ),
+        "globalSeq"
+    )
+    system.actorOf(
+        ClusterSingletonProxy.props("/user/globalSeq", proxySettings),
+        "globalSeqProxy"
+    )
+}
+"#;
+        let parsed = parse_source(src, SourceLang::Kotlin);
+        assert_eq!(parsed.spawn_calls.len(), 2);
+        assert_eq!(parsed.spawn_calls[0].kind, SpawnKind::ClusterSingleton);
+        assert_eq!(
+            parsed.spawn_calls[0].actor_class_name.as_deref(),
+            Some("GlobalSeqActor")
+        );
+        assert_eq!(parsed.spawn_calls[0].actor_name_arg.as_deref(), Some("globalSeq"));
+        assert_eq!(parsed.spawn_calls[1].kind, SpawnKind::ClusterSingletonProxy);
+        assert_eq!(
+            parsed.spawn_calls[1].singleton_path.as_deref(),
+            Some("/user/globalSeq")
+        );
+        assert_eq!(
+            parsed.spawn_calls[1].actor_name_arg.as_deref(),
+            Some("globalSeqProxy")
+        );
     }
 }

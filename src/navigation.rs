@@ -946,6 +946,7 @@ pub fn find_spawn_sites(project: &Project, actor_name: &str) -> Result<Vec<Spawn
             || m.line.contains(".actorProps(")
             || m.line.contains("actorOf")
             || m.line.contains("ClusterSharding")
+            || m.line.contains("ClusterSingleton")
             || m.line.contains(".class")
             || m.line.contains("::class")
             || m.line.contains("classOf");

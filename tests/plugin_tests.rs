@@ -1278,3 +1278,64 @@ fun startSharding(system: ActorSystem) {
     assert!(flat_items.iter().all(|i| !i.key.starts_with("group:")));
     assert!(flat_items.iter().any(|i| i.label == "InventoryActor"));
 }
+
+#[test]
+fn cluster_singleton_manager_proxy_and_overview() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let singleton_path = "/proj/src/main/kotlin/com/acme/GlobalClockActor.kt";
+    let singleton_src = r#"package com.acme
+
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, PoisonPill, Props}
+import org.apache.pekko.cluster.singleton.{ClusterSingletonManager, ClusterSingletonProxy}
+
+class GlobalClockActor : AbstractActor() {
+    companion object {
+        fun props(): Props = Props.create(GlobalClockActor::class.java)
+    }
+
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+
+fun startSingleton(system: ActorSystem) {
+    system.actorOf(
+        ClusterSingletonManager.props(GlobalClockActor.props(), PoisonPill.getInstance(), settings),
+        "globalClock"
+    )
+    system.actorOf(
+        ClusterSingletonProxy.props("/user/globalClock", proxySettings),
+        "globalClockProxy"
+    )
+}
+"#;
+    host.add_file(singleton_path, singleton_src);
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let view = plugin.render("actors", None, &host.invocation()).unwrap();
+    assert_eq!(
+        view.status.as_deref(),
+        Some("1 Actors · 0 Persistent · 0 ShardRegions · 1 Singletons")
+    );
+    let Body::Tree(items) = view.body else { panic!() };
+    assert!(items.iter().any(|i| i.key == "group:singletons" && i.label == "Cluster Singletons"));
+    let s_item = items
+        .iter()
+        .find(|i| i.label == "Singleton: globalClock")
+        .expect("Singleton node");
+    let skey = s_item.key.clone();
+
+    plugin.handle("actors", ViewEvent::Expand(skey.clone()), &host.invocation()).unwrap();
+    let view2 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items2) = view2.body else { panic!() };
+    assert!(items2
+        .iter()
+        .any(|i| i.parent.as_deref() == Some(&skey) && i.label == "GlobalClockActor"));
+    let proxy_item = items2
+        .iter()
+        .find(|i| i.parent.as_deref() == Some(&skey) && i.label == "Proxy: globalClockProxy")
+        .expect("linked proxy node");
+    plugin.handle("actors", ViewEvent::Activate(proxy_item.key.clone()), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, singleton_path);
+    assert_eq!(host.opened_locations().last().unwrap().1, 18);
+}

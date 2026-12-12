@@ -71,6 +71,22 @@ struct ShardRegionInfo {
     region_senders: Vec<MessageEntry>,
 }
 
+#[derive(Clone, Debug)]
+struct SingletonProxyInfo {
+    singleton_path: String,
+    proxy_name: Option<String>,
+    location: Location,
+}
+
+#[derive(Clone, Debug)]
+struct SingletonInfo {
+    id: String,
+    actor_name: Option<String>,
+    singleton_name: Option<String>,
+    location: Location,
+    proxies: Vec<SingletonProxyInfo>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProjectActorOverview {
     root: String,
@@ -78,6 +94,8 @@ pub struct ProjectActorOverview {
     actors: Vec<OverviewActor>,
     system_roots: BTreeSet<String>,
     shard_regions: Vec<ShardRegionInfo>,
+    singletons: Vec<SingletonInfo>,
+    singleton_proxies: Vec<SingletonProxyInfo>,
 }
 
 #[derive(Default)]
@@ -154,8 +172,11 @@ impl ActorOverviewState {
             .filter(|a| a.kind == ActorKind::PersistentActor)
             .count();
         let shards = overview.shard_regions.len();
-        let status = if total == 0 && shards == 0 {
-            "No Classic Actors or ShardRegions found".to_owned()
+        let singletons = overview.singletons.len();
+        let status = if total == 0 && shards == 0 && singletons == 0 {
+            "No Classic Actors, Singletons, or ShardRegions found".to_owned()
+        } else if singletons > 0 {
+            format!("{total} Actors · {persistent} Persistent · {shards} ShardRegions · {singletons} Singletons")
         } else {
             format!("{total} Actors · {persistent} Persistent · {shards} ShardRegions")
         };
@@ -217,7 +238,11 @@ impl ActorOverviewState {
     }
 
     fn build_tree_items(&mut self, overview: &ProjectActorOverview) -> Vec<TreeItem> {
-        if overview.actors.is_empty() && overview.shard_regions.is_empty() {
+        if overview.actors.is_empty()
+            && overview.shard_regions.is_empty()
+            && overview.singletons.is_empty()
+            && overview.singleton_proxies.is_empty()
+        {
             return Vec::new();
         }
 
@@ -249,6 +274,11 @@ impl ActorOverviewState {
             .iter()
             .filter_map(|r| r.entity_actor_name.as_deref())
             .collect();
+        let singleton_actor_names: BTreeSet<&str> = overview
+            .singletons
+            .iter()
+            .filter_map(|s| s.actor_name.as_deref())
+            .collect();
 
         let mut hierarchy_roots: Vec<&OverviewActor> = Vec::new();
         let mut sharding_fallback_actors: Vec<&OverviewActor> = Vec::new();
@@ -259,8 +289,11 @@ impl ActorOverviewState {
             let is_parent = parent_names.contains(actor.name.as_str());
             let is_child = child_names.contains(actor.name.as_str());
             let is_explicit_sharded = sharded_entity_names.contains(actor.name.as_str());
+            let is_singleton = singleton_actor_names.contains(actor.name.as_str());
 
-            if is_root_spawn || (is_parent && !is_child) {
+            if is_singleton && !is_parent {
+                // Shown under `Cluster Singletons`.
+            } else if is_root_spawn || (is_parent && !is_child) {
                 hierarchy_roots.push(actor);
             } else if is_explicit_sharded {
                 // Shown under its ShardRegion node in `Cluster Sharding`.
@@ -386,6 +419,78 @@ impl ActorOverviewState {
                         actor.shard_base_hint.as_deref(),
                         &mut visited,
                         &mut items,
+                    );
+                }
+            }
+        }
+
+        // Group 2b: Cluster Singletons (`ClusterSingletonManager` & `ClusterSingletonProxy`)
+        if !overview.singletons.is_empty() || !overview.singleton_proxies.is_empty() {
+            let gkey = "group:singletons";
+            let expanded = !self.collapsed_groups.contains(gkey);
+            let count = overview.singletons.len() + overview.singleton_proxies.len();
+            items.push(
+                TreeItem::new(gkey, "Cluster Singletons")
+                    .detail(&format!("{count} item(s)"))
+                    .expandable(expanded),
+            );
+            if expanded {
+                for s in &overview.singletons {
+                    let skey = format!("singleton:{}", s.id);
+                    let s_exp = self.expanded_nodes.contains(&skey);
+                    self.node_locations.insert(skey.clone(), s.location.clone());
+                    let label = s
+                        .singleton_name
+                        .as_deref()
+                        .or(s.actor_name.as_deref())
+                        .unwrap_or("ClusterSingleton");
+                    let detail = match (&s.actor_name, &s.singleton_name) {
+                        (Some(act), Some(_)) => format!("Singleton -> {act}"),
+                        (Some(_), None) => "ClusterSingletonManager".to_owned(),
+                        _ => "ClusterSingleton".to_owned(),
+                    };
+                    items.push(
+                        TreeItem::new(&skey, &format!("Singleton: {label}"))
+                            .parent(gkey)
+                            .icon("icons/actor.svg")
+                            .detail(&detail)
+                            .expandable(s_exp),
+                    );
+                    if s_exp {
+                        if let Some(act_name) = &s.actor_name
+                            && let Some(act) = overview.actors.iter().find(|a| a.name == *act_name)
+                        {
+                            let mut visited = BTreeSet::new();
+                            self.push_actor_subtree(
+                                overview,
+                                act,
+                                Some(&skey),
+                                &skey,
+                                Some("Singleton"),
+                                &mut visited,
+                                &mut items,
+                            );
+                        }
+                        for (idx, p) in s.proxies.iter().enumerate() {
+                            let pkey = format!("{skey}:proxy:{idx}");
+                            self.node_locations.insert(pkey.clone(), p.location.clone());
+                            let plabel = p.proxy_name.as_deref().unwrap_or("ClusterSingletonProxy");
+                            items.push(
+                                TreeItem::new(&pkey, &format!("Proxy: {plabel}"))
+                                    .parent(&skey)
+                                    .detail(&p.singleton_path),
+                            );
+                        }
+                    }
+                }
+                for (idx, p) in overview.singleton_proxies.iter().enumerate() {
+                    let pkey = format!("singleton-orphan-proxy:{idx}");
+                    self.node_locations.insert(pkey.clone(), p.location.clone());
+                    let plabel = p.proxy_name.as_deref().unwrap_or("ClusterSingletonProxy");
+                    items.push(
+                        TreeItem::new(&pkey, &format!("Proxy: {plabel}"))
+                            .parent(gkey)
+                            .detail(&p.singleton_path),
                     );
                 }
             }
@@ -678,6 +783,33 @@ impl ProjectActorOverview {
                             region_senders: Vec::new(),
                         });
                     }
+                    SpawnKind::ClusterSingleton => {
+                        let id = format!("{path}#{}", spawn.call_range.start.line);
+                        overview.singletons.push(SingletonInfo {
+                            id,
+                            actor_name: spawn.actor_class_name.clone(),
+                            singleton_name: spawn.actor_name_arg.clone(),
+                            location: Location {
+                                path: path.clone(),
+                                range: spawn.call_range,
+                            },
+                            proxies: Vec::new(),
+                        });
+                    }
+                    SpawnKind::ClusterSingletonProxy => {
+                        let spath = spawn
+                            .singleton_path
+                            .clone()
+                            .unwrap_or_else(|| "/user/singleton".to_owned());
+                        overview.singleton_proxies.push(SingletonProxyInfo {
+                            singleton_path: spath,
+                            proxy_name: spawn.actor_name_arg.clone(),
+                            location: Location {
+                                path: path.clone(),
+                                range: spawn.call_range,
+                            },
+                        });
+                    }
                     SpawnKind::ContextChild | SpawnKind::FactoryCall => {}
                 }
             }
@@ -866,6 +998,21 @@ impl ProjectActorOverview {
                 region.region_senders = senders.clone();
             }
         }
+
+        // Attach `ClusterSingletonProxy` sites onto matching `SingletonInfo` by manager path leaf name.
+        let mut unmatched_proxies = Vec::new();
+        for proxy in overview.singleton_proxies.drain(..) {
+            let leaf = proxy.singleton_path.rsplit('/').next().unwrap_or("");
+            if let Some(target) = overview.singletons.iter_mut().find(|s| {
+                s.singleton_name.as_deref() == Some(leaf)
+                    || s.actor_name.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(leaf))
+            }) {
+                target.proxies.push(proxy);
+            } else {
+                unmatched_proxies.push(proxy);
+            }
+        }
+        overview.singleton_proxies = unmatched_proxies;
 
         overview
     }

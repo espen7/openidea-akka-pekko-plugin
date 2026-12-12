@@ -27,5 +27,18 @@ Branch: `develop` (branched from `master` at `v0.1.0`)
   - [x] Bump version to `0.2.0`, update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
   - [x] Final tests & commit
 
+- [x] **Phase 5 — Cluster Singleton**:
+  - [x] Parse `ClusterSingletonManager.props(...)` & `ClusterSingletonProxy.props(...)`
+  - [x] Group `Cluster Singletons` in Tool Window & link Proxy -> Manager -> Singleton Actor
+  - [x] Tests & commit
+- [ ] **Phase 6 — EventStream / EventBus**:
+  - [ ] Parse `eventStream.publish` / `subscribe` / `unsubscribe` & `EventBus` publish/subscribe
+  - [ ] Integrate with bidirectional Gutter navigation, `DocumentIndexer`, and Tool Window
+  - [ ] Tests & commit
+- [ ] **Phase 7 — Tool Window Subproject `Scope` Selector**:
+  - [ ] Auto-detect subprojects (`pom.xml` / `build.gradle*` / `build.sbt`) & add `Scope` toolbar switcher
+  - [ ] Update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
+  - [ ] Tests & commit
+
 ## Notes
 - Last updated: 2026-12-11
