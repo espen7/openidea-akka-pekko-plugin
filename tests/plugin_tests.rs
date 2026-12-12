@@ -1483,33 +1483,42 @@ class BattleActor : AbstractActor() {
 
     let mut plugin = AkkaPekkoPlugin::default();
 
-    // 1. Default `All Project` shows both `HomeActor` and `BattleActor`.
-    let view_all = plugin.render("actors", None, &host.invocation()).unwrap();
-    let Body::Tree(all_items) = view_all.body else { panic!() };
-    assert!(all_items.iter().any(|i| i.label == "HomeActor"));
-    assert!(all_items.iter().any(|i| i.label == "BattleActor"));
-
-    // 2. Switch Scope to `Current File Module` -> filters to `home` (`HomeActor` only).
-    host.answer_next_prompt(Some(&["current"]));
-    plugin
-        .handle("actors", ViewEvent::Button("scope".into()), &host.invocation())
-        .unwrap();
+    // 1. Default `Current File Module` auto-scopes to `home` (`HomeActor` only).
     let view_cur = plugin.render("actors", None, &host.invocation()).unwrap();
     assert!(view_cur.toolbar.iter().any(|b| b.id == "scope" && b.label == "Scope: home (Auto)"));
     let Body::Tree(cur_items) = view_cur.body else { panic!() };
     assert!(cur_items.iter().any(|i| i.label == "HomeActor"));
     assert!(!cur_items.iter().any(|i| i.label == "BattleActor"));
 
-    // 3. Switch Scope explicitly to `battle` -> shows `BattleActor` only.
-    host.answer_next_prompt(Some(&["mod:battle"]));
+    // 2. Switch active editor to `BattleActor.kt` -> auto-scopes to `battle` (`BattleActor` only).
+    host.open_editor(battle_actor_path, "kotlin", battle_actor_src, &[]);
+    let view_auto_bat = plugin.render("actors", None, &host.invocation()).unwrap();
+    assert!(view_auto_bat.toolbar.iter().any(|b| b.id == "scope" && b.label == "Scope: battle (Auto)"));
+    let Body::Tree(auto_bat_items) = view_auto_bat.body else { panic!() };
+    assert!(!auto_bat_items.iter().any(|i| i.label == "HomeActor"));
+    assert!(auto_bat_items.iter().any(|i| i.label == "BattleActor"));
+
+    // 3. Switch Scope explicitly to `All Project` -> shows both `HomeActor` and `BattleActor`.
+    host.answer_next_prompt(Some(&["all"]));
     plugin
         .handle("actors", ViewEvent::Button("scope".into()), &host.invocation())
         .unwrap();
-    let view_bat = plugin.render("actors", None, &host.invocation()).unwrap();
-    assert!(view_bat.toolbar.iter().any(|b| b.id == "scope" && b.label == "Scope: battle"));
-    let Body::Tree(bat_items) = view_bat.body else { panic!() };
-    assert!(!bat_items.iter().any(|i| i.label == "HomeActor"));
-    assert!(bat_items.iter().any(|i| i.label == "BattleActor"));
+    let view_all = plugin.render("actors", None, &host.invocation()).unwrap();
+    assert!(view_all.toolbar.iter().any(|b| b.id == "scope" && b.label == "Scope: All"));
+    let Body::Tree(all_items) = view_all.body else { panic!() };
+    assert!(all_items.iter().any(|i| i.label == "HomeActor"));
+    assert!(all_items.iter().any(|i| i.label == "BattleActor"));
+
+    // 4. Switch Scope explicitly to `home` -> shows `HomeActor` only.
+    host.answer_next_prompt(Some(&["mod:home"]));
+    plugin
+        .handle("actors", ViewEvent::Button("scope".into()), &host.invocation())
+        .unwrap();
+    let view_home = plugin.render("actors", None, &host.invocation()).unwrap();
+    assert!(view_home.toolbar.iter().any(|b| b.id == "scope" && b.label == "Scope: home"));
+    let Body::Tree(home_items) = view_home.body else { panic!() };
+    assert!(home_items.iter().any(|i| i.label == "HomeActor"));
+    assert!(!home_items.iter().any(|i| i.label == "BattleActor"));
 }
 
 #[test]

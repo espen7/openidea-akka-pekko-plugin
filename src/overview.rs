@@ -21,8 +21,8 @@ pub enum OverviewMode {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum OverviewScope {
     #[default]
-    AllProject,
     CurrentModule,
+    AllProject,
     Module(String),
 }
 
@@ -282,10 +282,10 @@ impl ActorOverviewState {
                 let root = project.root().unwrap_or_default();
                 let modules = discover_modules(&project, &root);
                 let mut pick_items = vec![
-                    PickItem::new("all", "All Project")
-                        .description("Scan all modules in this workspace"),
                     PickItem::new("current", "Current File Module")
                         .description("Follow the active editor's subproject"),
+                    PickItem::new("all", "All Project")
+                        .description("Scan all modules in this workspace"),
                 ];
                 for m in &modules {
                     pick_items.push(
