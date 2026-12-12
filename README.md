@@ -30,7 +30,7 @@ Classic Actor and HOCON support for **Akka** and **Apache Pekko** across **Java*
 
 ### Milestone 3 — Cross-File Message Flow, EventStream & Actor Overview
 - **Cross-File Message Flow & EventStream/EventBus**: Bidirectional Gutter navigation and `DocumentIndexer` edges between `tell` / `tellNoSender` / `!` / `ask` / `?` / `eventStream.publish(...)` call sites and `receiveBuilder().match(...)` / `matchEquals(...)` / `instanceof` / `when is` / Scala `case` / `eventStream.subscribe(...)` handlers.
-- **Actor Overview Tool Window**: Right-sidebar **Akka & Pekko** panel (`Hierarchy` / `Flat` modes, `All Project` / `Current Module` / subproject `Scope` switcher) displaying `actorOf` parent-child trees, **Cluster Sharding** (`ShardRegion` entities, `shardRegion(...)` senders, `*Shard*` base Actors), **Cluster Singletons** (Manager ↔ Proxy ↔ Singleton Actor), **EventStream / EventBus** channels, assigned dispatchers/mailboxes, handled/sent message protocols, and `become` states with click-to-jump navigation.
+- **Actor Overview Tool Window**: Right-sidebar **Akka & Pekko** panel (`Hierarchy` / `Flat` modes, `All Project` / `Current Module` / subproject `Scope` switcher) displaying `actorOf` parent-child trees, **Cluster Sharding** (`ShardRegion` entities, `shardRegion(...)` senders, `*Shard*` base Actors), **Cluster Singletons** (Manager ↔ Proxy ↔ Singleton Actor), **EventStream / EventBus** channels, lightweight **Routers** (`FromConfig`, `*Pool`, `*Group`, and `.conf` deployment routers), assigned dispatchers/mailboxes, handled/sent message protocols, and `become` states with click-to-jump navigation.
 
 ## Permissions
 

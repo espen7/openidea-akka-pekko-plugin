@@ -1511,3 +1511,57 @@ class BattleActor : AbstractActor() {
     assert!(!bat_items.iter().any(|i| i.label == "HomeActor"));
     assert!(bat_items.iter().any(|i| i.label == "BattleActor"));
 }
+
+#[test]
+fn overview_displays_code_and_hocon_routers_and_status_count() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let conf_path = "/proj/src/main/resources/application.conf";
+    let conf_src = r#"pekko.actor.deployment {
+  /cfgRouter {
+    router = round-robin-pool
+    nr-of-instances = 4
+  }
+  /groupRouter {
+    router = broadcast-group
+  }
+}
+"#;
+
+    let boot_path = "/proj/src/main/kotlin/com/acme/RouterBoot.kt";
+    let boot_src = r#"package com.acme
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, Props}
+import org.apache.pekko.routing.{FromConfig, ConsistentHashingPool}
+
+class TaskWorker : AbstractActor() {
+    companion object { fun props(): Props = Props.create(TaskWorker::class.java) }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+
+fun bootRouters(system: ActorSystem) {
+    system.actorOf(FromConfig.getInstance().props(TaskWorker.props()), "cfgRouter")
+    system.actorOf(ConsistentHashingPool(8).props(TaskWorker.props()), "hashRouter")
+}
+"#;
+
+    host.add_file(conf_path, conf_src);
+    host.add_file(boot_path, boot_src);
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let view = plugin.render("actors", None, &host.invocation()).unwrap();
+    assert_eq!(
+        view.status.as_deref(),
+        Some("1 Actors · 0 Persistent · 0 ShardRegions · 3 Routers")
+    );
+    let Body::Tree(items) = view.body else { panic!() };
+    assert!(items.iter().any(|i| i.key == "group:routers" && i.label == "Routers"));
+    assert!(items.iter().any(|i| i.label == "cfgRouter" && i.detail.as_deref() == Some("FromConfig -> TaskWorker")));
+    assert!(items.iter().any(|i| i.label == "hashRouter" && i.detail.as_deref() == Some("ConsistentHashingPool -> TaskWorker")));
+    let conf_router = items
+        .iter()
+        .find(|i| i.label == "groupRouter" && i.detail.as_deref() == Some("broadcast-group (.conf)"))
+        .expect("conf router node");
+    plugin.handle("actors", ViewEvent::Activate(conf_router.key.clone()), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, conf_path);
+}

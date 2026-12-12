@@ -506,6 +506,16 @@ pub struct ShardRegionRef {
     pub range: Range,
 }
 
+/// Lightweight Akka/Pekko Router declaration (`FromConfig`, `*Pool`, `*Group`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouterDecl {
+    pub kind_name: String,
+    pub routee_actor: Option<String>,
+    pub actor_name_arg: Option<String>,
+    pub range: Range,
+    pub line: u32,
+}
+
 /// Complete structural parse result for one file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedFile {
@@ -529,6 +539,7 @@ pub struct ParsedFile {
     pub send_calls: Vec<SendCall>,
     pub message_handlers: Vec<MessageHandler>,
     pub event_bus_ops: Vec<EventBusOp>,
+    pub routers: Vec<RouterDecl>,
 }
 
 pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
@@ -596,6 +607,15 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
     let message_handlers =
         scan_message_handlers(&tokens, lang, &actors, &state_handlers, &mut positions);
     let event_bus_ops = scan_event_bus_ops(&tokens, lang, &frameworks, &actors, &mut positions);
+    let routers = scan_routers(
+        text,
+        &tokens,
+        lang,
+        &frameworks,
+        &props_factories,
+        &string_constants,
+        &mut positions,
+    );
 
     ParsedFile {
         package,
@@ -618,6 +638,7 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         send_calls,
         message_handlers,
         event_bus_ops,
+        routers,
     }
 }
 
@@ -2313,6 +2334,7 @@ fn scan_spawn_calls(
                 tokens[i].clean_ident(),
                 "Props" | "System" | "Properties" | "Config" | "ClusterSingletonManager" | "ClusterSingletonProxy"
             )
+            && !is_router_type_name(tokens[i].clean_ident())
             && !(i > 0 && tokens[i - 1].text == ".")
             && let Some((recv_tok, method_tok, open_idx, close_idx)) =
                 match_factory_call_at(tokens, i, props_factories)
@@ -2700,6 +2722,7 @@ fn scan_props_helper_calls(
                 tokens[i].clean_ident(),
                 "Props" | "System" | "Properties" | "Config" | "ClusterSingletonManager" | "ClusterSingletonProxy"
             )
+            && !is_router_type_name(tokens[i].clean_ident())
             && !(i > 0 && tokens[i - 1].text == ".")
             && let Some((recv_tok, method_tok, open_idx, close_idx)) =
                 match_factory_call_at(tokens, i, props_factories)
@@ -3986,6 +4009,147 @@ fn find_event_bus_chain_start(tokens: &[Token<'_>], dot_idx: usize) -> usize {
     k
 }
 
+fn scan_routers(
+    text: &str,
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    frameworks: &DetectedFrameworks,
+    props_factories: &[PropsFactoryDecl],
+    string_constants: &[StringConstant],
+    positions: &mut Positions<'_>,
+) -> Vec<RouterDecl> {
+    if frameworks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        // 1. `actorOf(FromConfig.../RoundRobinPool..., "routerName")`
+        if tokens[i].is_ident()
+            && tokens[i].text == "actorOf"
+            && tokens.get(i + 1).map(|t| t.text) == Some("(")
+            && let Some(close) = matching_delimiter(tokens, i + 1, "(", ")")
+        {
+            let args = split_top_level_args(&tokens[i + 2..close]);
+            if let Some(arg0) = args.first()
+                && let Some((kind_name, routee_actor, _)) =
+                    extract_router_from_expr(arg0, lang, props_factories, positions)
+            {
+                let name_arg = find_named_or_positional_arg(&args, "name", 1)
+                    .and_then(|a| extract_string_or_const(a, text, string_constants));
+                let span_start = find_receiver_chain_start(tokens, i);
+                let range = positions.range(tokens[span_start].start, tokens[close].end);
+                out.push(RouterDecl {
+                    kind_name,
+                    routee_actor,
+                    actor_name_arg: name_arg,
+                    line: range.start.line,
+                    range,
+                });
+                i = close + 1;
+                continue;
+            }
+        }
+
+        // 2. Standalone `FromConfig.getInstance().props(...)` / `new RoundRobinPool(...)` / `RoundRobinPool(...)`
+        if tokens[i].is_ident()
+            && is_router_type_name(tokens[i].clean_ident())
+            && !tokens.get(i.wrapping_sub(1)).is_some_and(|p| p.text == ".")
+        {
+            let slice_end = (i + 32).min(tokens.len());
+            if let Some((kind_name, routee_actor, consumed_end)) =
+                extract_router_from_expr(&tokens[i..slice_end], lang, props_factories, positions)
+            {
+                let range = positions.range(tokens[i].start, tokens[i + consumed_end - 1].end);
+                out.push(RouterDecl {
+                    kind_name,
+                    routee_actor,
+                    actor_name_arg: None,
+                    line: range.start.line,
+                    range,
+                });
+                i += consumed_end;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+    out
+}
+
+fn is_router_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "FromConfig"
+            | "RoundRobinPool"
+            | "RandomPool"
+            | "SmallestMailboxPool"
+            | "BalancingPool"
+            | "BroadcastPool"
+            | "ScatterGatherFirstCompletedPool"
+            | "TailChoppingPool"
+            | "ConsistentHashingPool"
+            | "RoundRobinGroup"
+            | "RandomGroup"
+            | "BroadcastGroup"
+            | "ScatterGatherFirstCompletedGroup"
+            | "TailChoppingGroup"
+            | "ConsistentHashingGroup"
+    )
+}
+
+fn extract_router_from_expr(
+    expr: &[Token<'_>],
+    lang: SourceLang,
+    props_factories: &[PropsFactoryDecl],
+    positions: &mut Positions<'_>,
+) -> Option<(String, Option<String>, usize)> {
+    for (idx, tok) in expr.iter().enumerate() {
+        if !tok.is_ident() || !is_router_type_name(tok.clean_ident()) {
+            continue;
+        }
+        let kind_name = tok.clean_ident().to_owned();
+        let mut cur = idx + 1;
+
+        if kind_name == "FromConfig" {
+            // `FromConfig.getInstance()` or `FromConfig`
+            if expr.get(cur).map(|t| t.text) == Some(".")
+                && expr.get(cur + 1).is_some_and(|t| t.is_ident() && t.text == "getInstance")
+                && expr.get(cur + 2).map(|t| t.text) == Some("(")
+                && let Some(c) = matching_delimiter(expr, cur + 2, "(", ")")
+            {
+                cur = c + 1;
+            }
+        } else if expr.get(cur).map(|t| t.text) == Some("(")
+            && let Some(c) = matching_delimiter(expr, cur, "(", ")")
+        {
+            cur = c + 1;
+        } else {
+            continue;
+        }
+
+        let mut routee_actor = None;
+        if expr.get(cur).map(|t| t.text) == Some(".")
+            && expr.get(cur + 1).is_some_and(|t| t.is_ident() && t.text == "props")
+            && expr.get(cur + 2).map(|t| t.text) == Some("(")
+            && let Some(c) = matching_delimiter(expr, cur + 2, "(", ")")
+        {
+            let inner = &expr[cur + 3..c];
+            let (actor, _, _, _) = resolve_props_expr_tokens(inner, lang, props_factories, &[], positions);
+            routee_actor = actor;
+            cur = c + 1;
+        } else if kind_name == "FromConfig" {
+            // Require `.props(...)` after `FromConfig` to avoid matching `import ...FromConfig`.
+            continue;
+        }
+
+        return Some((kind_name, routee_actor, cur));
+    }
+    None
+}
+
 fn is_ignored_message_type(name: &str) -> bool {
     matches!(
         name,
@@ -4438,5 +4602,31 @@ class AuditActor : AbstractActor() {
         assert_eq!(parsed.event_bus_ops[1].kind, EventOpKind::Publish);
         assert_eq!(parsed.event_bus_ops[1].bus_kind, "eventBus");
         assert_eq!(parsed.event_bus_ops[1].event_type, "AuditLogged");
+    }
+
+    #[test]
+    fn parses_routers_from_config_and_pools() {
+        let src = r#"package com.acme
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, Props}
+import org.apache.pekko.routing.{FromConfig, RoundRobinPool}
+
+class WorkerActor : AbstractActor() {
+    companion object { fun props(): Props = Props.create(WorkerActor::class.java) }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+
+fun boot(system: ActorSystem) {
+    system.actorOf(FromConfig.getInstance().props(WorkerActor.props()), "cfgRouter")
+    system.actorOf(RoundRobinPool(4).props(WorkerActor.props()), "poolRouter")
+}
+"#;
+        let parsed = parse_source(src, SourceLang::Kotlin);
+        assert_eq!(parsed.routers.len(), 2);
+        assert_eq!(parsed.routers[0].kind_name, "FromConfig");
+        assert_eq!(parsed.routers[0].actor_name_arg.as_deref(), Some("cfgRouter"));
+        assert_eq!(parsed.routers[0].routee_actor.as_deref(), Some("WorkerActor"));
+        assert_eq!(parsed.routers[1].kind_name, "RoundRobinPool");
+        assert_eq!(parsed.routers[1].actor_name_arg.as_deref(), Some("poolRouter"));
+        assert_eq!(parsed.routers[1].routee_actor.as_deref(), Some("WorkerActor"));
     }
 }

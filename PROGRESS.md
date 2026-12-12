@@ -39,6 +39,10 @@ Branch: `develop` (branched from `master` at `v0.1.0`)
   - [x] Auto-detect subprojects (`pom.xml` / `build.gradle*` / `build.sbt`) & add `Scope` toolbar switcher
   - [x] Update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
   - [x] Tests & commit
+- [x] **Phase 8 — Lightweight Router Overview**:
+  - [x] Detect `FromConfig`, `*Pool`, `*Group` & `.conf` deployment `router = ...`
+  - [x] Show `Routers` group & router count in Tool Window status bar
+  - [x] Tests & commit
 
 ## Notes
 - Last updated: 2026-12-11

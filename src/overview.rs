@@ -101,6 +101,13 @@ struct EventChannelInfo {
     subscribers: Vec<MessageEntry>,
 }
 
+#[derive(Clone, Debug)]
+struct RouterInfo {
+    label: String,
+    detail: String,
+    location: Location,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProjectActorOverview {
     root: String,
@@ -112,6 +119,7 @@ pub struct ProjectActorOverview {
     singletons: Vec<SingletonInfo>,
     singleton_proxies: Vec<SingletonProxyInfo>,
     event_channels: BTreeMap<String, EventChannelInfo>,
+    routers: Vec<RouterInfo>,
 }
 
 #[derive(Default)]
@@ -211,12 +219,22 @@ impl ActorOverviewState {
             .count();
         let shards = overview.shard_regions.len();
         let singletons = overview.singletons.len();
-        let status = if total == 0 && shards == 0 && singletons == 0 {
+        let routers = overview.routers.len();
+        let status = if total == 0 && shards == 0 && singletons == 0 && routers == 0 {
             "No Classic Actors, Singletons, or ShardRegions found".to_owned()
-        } else if singletons > 0 {
-            format!("{total} Actors · {persistent} Persistent · {shards} ShardRegions · {singletons} Singletons")
         } else {
-            format!("{total} Actors · {persistent} Persistent · {shards} ShardRegions")
+            let mut parts = vec![
+                format!("{total} Actors"),
+                format!("{persistent} Persistent"),
+                format!("{shards} ShardRegions"),
+            ];
+            if singletons > 0 {
+                parts.push(format!("{singletons} Singletons"));
+            }
+            if routers > 0 {
+                parts.push(format!("{routers} Routers"));
+            }
+            parts.join(" · ")
         };
 
         let body = if items.is_empty() {
@@ -319,6 +337,7 @@ impl ActorOverviewState {
             && overview.singletons.is_empty()
             && overview.singleton_proxies.is_empty()
             && overview.event_channels.is_empty()
+            && overview.routers.is_empty()
         {
             return Vec::new();
         }
@@ -646,6 +665,29 @@ impl ActorOverviewState {
             }
         }
 
+        // Group 5: Routers (`FromConfig`, `*Pool`, `*Group`, and `.conf` deployment routers)
+        if !overview.routers.is_empty() {
+            let gkey = "group:routers";
+            let expanded = !self.collapsed_groups.contains(gkey);
+            items.push(
+                TreeItem::new(gkey, "Routers")
+                    .detail(&format!("{} router(s)", overview.routers.len()))
+                    .expandable(expanded),
+            );
+            if expanded {
+                for (idx, r) in overview.routers.iter().enumerate() {
+                    let rkey = format!("router:{idx}");
+                    self.node_locations.insert(rkey.clone(), r.location.clone());
+                    items.push(
+                        TreeItem::new(&rkey, &r.label)
+                            .parent(gkey)
+                            .icon("icons/actor.svg")
+                            .detail(&r.detail),
+                    );
+                }
+            }
+        }
+
         items
     }
 
@@ -930,6 +972,28 @@ impl ProjectActorOverview {
                     }),
                     EventOpKind::Unsubscribe => {}
                 }
+            }
+
+            // Collect lightweight Router declarations (`FromConfig`, `*Pool`, `*Group`).
+            for r in &parsed.routers {
+                let label = r
+                    .actor_name_arg
+                    .clone()
+                    .unwrap_or_else(|| r.kind_name.clone());
+                let detail = match (&r.actor_name_arg, &r.routee_actor) {
+                    (Some(_), Some(act)) => format!("{} -> {act}", r.kind_name),
+                    (Some(_), None) => r.kind_name.clone(),
+                    (None, Some(act)) => format!("routee -> {act}"),
+                    (None, None) => format!("line {}", r.line + 1),
+                };
+                overview.routers.push(RouterInfo {
+                    label,
+                    detail,
+                    location: Location {
+                        path: path.clone(),
+                        range: r.range,
+                    },
+                });
             }
 
             // Collect `ClusterSharding.start` & `system.actorOf` registrations.
@@ -1218,6 +1282,37 @@ impl ProjectActorOverview {
             }
         }
         overview.singleton_proxies = unmatched_proxies;
+
+        // Include HOCON deployment routers when inspecting the whole project.
+        if overview.scope_dir.is_none()
+            && let Some(idx) = hocon_index.as_ref()
+        {
+            for (hpath, parsed_conf) in &idx.files {
+                for rr in &parsed_conf.router_refs {
+                    let leaf = rr
+                        .deployment_path
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&rr.deployment_path)
+                        .trim_start_matches('/')
+                        .to_owned();
+                    let already_in_code = overview
+                        .routers
+                        .iter()
+                        .any(|r| r.label == leaf);
+                    if !already_in_code {
+                        overview.routers.push(RouterInfo {
+                            label: if leaf.is_empty() { rr.router_type.clone() } else { leaf },
+                            detail: format!("{} (.conf)", rr.router_type),
+                            location: Location {
+                                path: hpath.clone(),
+                                range: rr.range,
+                            },
+                        });
+                    }
+                }
+            }
+        }
 
         overview
     }

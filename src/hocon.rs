@@ -73,12 +73,20 @@ pub struct HoconDispatcherRef {
     pub range: Range,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoconRouterRef {
+    pub deployment_path: String,
+    pub router_type: String,
+    pub range: Range,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedHocon {
     pub entries: Vec<HoconEntry>,
     pub class_refs: Vec<HoconClassRef>,
     pub dispatcher_refs: Vec<HoconDispatcherRef>,
     pub mailbox_refs: Vec<HoconDispatcherRef>,
+    pub router_refs: Vec<HoconRouterRef>,
     pub allow_java_serialization_off: bool,
     pub serialization_bound_types: Vec<String>,
 }
@@ -484,14 +492,21 @@ fn record_semantics(
         });
     }
 
-    // 5. `router = "com.foo.CustomRouter"`
-    if raw_key == "router" && looks_like_fqn(val) {
-        parsed.class_refs.push(HoconClassRef {
-            fqn: val.to_owned(),
-            simple_name: val.rsplit('.').next().unwrap_or(val).to_owned(),
+    // 5. `router = round-robin-pool` / `router = "com.foo.CustomRouter"`
+    if raw_key == "router" && !val.is_empty() {
+        parsed.router_refs.push(HoconRouterRef {
+            deployment_path: parent_joined.clone(),
+            router_type: val.to_owned(),
             range: vrange,
-            context: HoconRefContext::Router,
         });
+        if looks_like_fqn(val) {
+            parsed.class_refs.push(HoconClassRef {
+                fqn: val.to_owned(),
+                simple_name: val.rsplit('.').next().unwrap_or(val).to_owned(),
+                range: vrange,
+                context: HoconRefContext::Router,
+            });
+        }
     }
 
     // 6. `provider = "com.foo.CustomRefProvider"` / `class = "com.foo.Foo"`
