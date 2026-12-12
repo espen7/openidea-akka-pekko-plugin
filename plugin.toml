@@ -1,6 +1,6 @@
 id = "espen7.akka-pekko"
 name = "Akka & Pekko"
-version = "0.2.0"
+version = "0.1.1"
 icon = "icons/plugin.svg"
 description = "Classic Actor and HOCON support for Akka and Apache Pekko across Java, Kotlin, and Scala: Gutter navigation, factory/sharding spawn tracking, custom props() & become() navigation, cross-file message flow, Actor Overview tool window, and static inspections."
 authors = ["espen7"]
