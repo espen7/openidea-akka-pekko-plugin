@@ -2193,12 +2193,9 @@ fn scan_spawn_calls(
             }
         }
 
-        // 1b. Wrapper Sharding calls (`startShardRegion(...)`, `registerShardRegion(...)`, `startShardProxy(...)`, `shardRef(...)`)
+        // 1b. Wrapper Sharding calls with entity props (`startShardRegion(typeArg, EntityActor.props(), ...)` / `registerShardRegion(...)`)
         if tokens[i].is_ident()
-            && matches!(
-                tokens[i].text,
-                "startShardRegion" | "registerShardRegion" | "startShardProxy" | "shardRef"
-            )
+            && matches!(tokens[i].text, "startShardRegion" | "registerShardRegion")
             && !is_method_declaration(tokens, i, lang)
             && tokens.get(i + 1).map(|t| t.text) == Some("(")
             && let Some(close) = matching_delimiter(tokens, i + 1, "(", ")")
@@ -2207,32 +2204,19 @@ fn scan_spawn_calls(
             let looks_like_decl = args
                 .first()
                 .is_some_and(|a| a.iter().any(|t| t.text == ":"));
-            if !looks_like_decl && let Some(type_arg) = args.first() {
-                let is_proxy = matches!(tokens[i].text, "startShardProxy" | "shardRef");
-                let shard_type_name = extract_string_or_const(type_arg, text, string_constants);
-                if shard_type_name.is_some() {
-                    let props_arg = if is_proxy { None } else { args.get(1).copied() };
-                    let (actor_class_name, target_range, factory_method_name, factory_range) =
-                        props_arg
-                            .map(|a| {
-                                resolve_props_expr_tokens(
-                                    a,
-                                    lang,
-                                    props_factories,
-                                    &local_props_vars,
-                                    positions,
-                                )
-                            })
-                            .unwrap_or((None, None, None, None));
-                    if is_proxy && let Some(type_name) = &shard_type_name {
-                        let span_start = find_receiver_chain_start(tokens, i);
-                        let var_name = assigned_var_name(tokens, span_start);
-                        shard_regions.push(ShardRegionRef {
-                            type_name: type_name.clone(),
-                            var_name,
-                            range: positions.range(tokens[i].start, tokens[close].end),
-                        });
-                    }
+            if !looks_like_decl && let Some(props_arg) = args.get(1).copied() {
+                let (actor_class_name, target_range, factory_method_name, factory_range) =
+                    resolve_props_expr_tokens(
+                        props_arg,
+                        lang,
+                        props_factories,
+                        &local_props_vars,
+                        positions,
+                    );
+                if actor_class_name.is_some() {
+                    let shard_type_name = args
+                        .first()
+                        .and_then(|a| extract_string_or_const(a, text, string_constants));
                     let span_start = find_receiver_chain_start(tokens, i);
                     spawns.push(ActorSpawnCall {
                         kind: SpawnKind::ClusterSharding,
@@ -2245,7 +2229,7 @@ fn scan_spawn_calls(
                         actor_name_arg: shard_type_name.clone(),
                         shard_type_name,
                         singleton_path: None,
-                        is_proxy,
+                        is_proxy: false,
                     });
                     i = close + 1;
                     continue;
@@ -2306,12 +2290,6 @@ fn scan_spawn_calls(
             };
             let is_proxy = kind == SpawnKind::ClusterSingletonProxy;
             let span_start = find_receiver_chain_start(tokens, call_start_tok);
-            let name_arg = name_arg.or_else(|| {
-                singleton_kind
-                    .is_some()
-                    .then(|| assigned_var_name(tokens, span_start))
-                    .flatten()
-            });
             spawns.push(ActorSpawnCall {
                 kind,
                 actor_class_name,
@@ -2516,21 +2494,6 @@ fn extract_string_or_const(
         let cname = const_tok.clean_ident();
         if let Some(found) = string_constants.iter().find(|c| c.name == cname) {
             return Some(found.value.clone());
-        }
-        // Preserve qualified constants/enums like `SlotEntityType.PLAYER` or `AlliCoordinatorRef.PROXY_NAME`.
-        if arg.len() >= 3 && is_upper_type_name(arg[0].clean_ident()) {
-            let joined: String = arg
-                .iter()
-                .map(|t| if t.text == "." { "." } else { t.clean_ident() })
-                .collect();
-            return Some(joined);
-        }
-        if cname.len() >= 2
-            && cname
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            return Some(cname.to_owned());
         }
     }
     None

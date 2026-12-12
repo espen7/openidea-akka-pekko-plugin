@@ -422,11 +422,19 @@ impl ActorOverviewState {
             }
         }
 
-        // Group 2: Cluster Sharding (`ShardRegion`s + `*Shard*` base actors)
-        if !overview.shard_regions.is_empty() || !sharding_fallback_actors.is_empty() {
+        // Group 2: Cluster Sharding (`ShardRegion` entities + `*Shard*` base actors)
+        let visible_regions: Vec<&ShardRegionInfo> = overview
+            .shard_regions
+            .iter()
+            .filter(|r| {
+                r.entity_actor_name.is_some()
+                    || (!r.type_name.is_empty() && r.type_name != "ShardRegion")
+            })
+            .collect();
+        if !visible_regions.is_empty() || !sharding_fallback_actors.is_empty() {
             let gkey = "group:sharding";
             let expanded = !self.collapsed_groups.contains(gkey);
-            let count = overview.shard_regions.len() + sharding_fallback_actors.len();
+            let count = visible_regions.len() + sharding_fallback_actors.len();
             items.push(
                 TreeItem::new(gkey, "Cluster Sharding")
                     .icon("layers")
@@ -434,77 +442,66 @@ impl ActorOverviewState {
                     .expandable(expanded),
             );
             if expanded {
-                for region in &overview.shard_regions {
-                    let rkey = format!("shard:{}", region.id);
+                for region in visible_regions {
                     let ent_actor = region
                         .entity_actor_name
                         .as_deref()
                         .and_then(|ent_name| overview.actors.iter().find(|a| a.name == ent_name));
-                    let has_children = ent_actor.is_some() || !region.region_senders.is_empty();
-                    let r_expanded = has_children && self.expanded_nodes.contains(&rkey);
+                    if let Some(ent_actor) = ent_actor {
+                        let mut visited = BTreeSet::new();
+                        self.push_actor_subtree(
+                            overview,
+                            ent_actor,
+                            Some(gkey),
+                            &format!("shard:{}", region.id),
+                            Some("ShardEntity"),
+                            &mut visited,
+                            &mut items,
+                        );
+                        continue;
+                    }
+
+                    let rkey = format!("shard:{}", region.id);
                     self.node_locations
                         .insert(rkey.clone(), region.registration_location.clone());
 
-                    let label = if region.type_name == "ShardRegion" {
-                        region
-                            .entity_actor_name
-                            .as_deref()
-                            .unwrap_or("ShardRegion")
+                    if let Some(ent_name) = &region.entity_actor_name {
+                        items.push(
+                            TreeItem::new(&rkey, ent_name)
+                                .parent(gkey)
+                                .icon("module")
+                                .detail("ShardEntity"),
+                        );
+                        continue;
+                    }
+
+                    let has_senders = !region.region_senders.is_empty();
+                    let r_expanded = has_senders && self.expanded_nodes.contains(&rkey);
+                    let detail = if region.is_proxy {
+                        "ShardRegion Proxy"
                     } else {
-                        region.type_name.as_str()
-                    };
-                    let detail = match (&region.entity_actor_name, region.is_proxy) {
-                        (Some(ent), false) => format!("ShardRegion -> {ent}"),
-                        (_, true) => "ShardRegion Proxy".to_owned(),
-                        (None, false) => "ShardRegion".to_owned(),
+                        "ShardRegion"
                     };
                     let region_icon = if region.is_proxy { "symlink-mark" } else { "layers" };
-                    let mut node = TreeItem::new(&rkey, label)
+                    let mut node = TreeItem::new(&rkey, &region.type_name)
                         .parent(gkey)
                         .icon(region_icon)
-                        .detail(&detail);
-                    if has_children {
+                        .detail(detail);
+                    if has_senders {
                         node = node.expandable(r_expanded);
                     }
                     items.push(node);
 
-                    if r_expanded {
-                        if let Some(ent_actor) = ent_actor {
-                            let mut visited = BTreeSet::new();
-                            self.push_actor_subtree(
-                                overview,
-                                ent_actor,
-                                Some(&rkey),
-                                &rkey,
-                                Some("Entity"),
-                                &mut visited,
-                                &mut items,
-                            );
-                        }
-                        if !region.region_senders.is_empty() {
-                            let skey = format!("{rkey}:senders");
-                            let s_exp = self.expanded_nodes.contains(&skey);
+                    if r_expanded && has_senders {
+                        for (idx, msg) in region.region_senders.iter().enumerate() {
+                            let mkey = format!("{rkey}:sender:{idx}");
+                            self.node_locations.insert(mkey.clone(), msg.location.clone());
                             items.push(
-                                TreeItem::new(
-                                    &skey,
-                                    &format!("Region Senders ({})", region.region_senders.len()),
-                                )
-                                .parent(&rkey)
-                                .icon("vcs-outgoing")
-                                .expandable(s_exp),
+                                TreeItem::new(&mkey, &msg.message_type)
+                                    .parent(&rkey)
+                                    .icon("vcs-outgoing")
+                                    .detail(&msg.detail),
                             );
-                            if s_exp {
-                                for (idx, msg) in region.region_senders.iter().enumerate() {
-                                    let mkey = format!("{skey}:{idx}");
-                                    self.node_locations.insert(mkey.clone(), msg.location.clone());
-                                    items.push(
-                                        TreeItem::new(&mkey, &msg.message_type)
-                                            .parent(&skey)
-                                            .icon("vcs-outgoing")
-                                            .detail(&msg.detail),
-                                    );
-                                }
-                            }
                         }
                     }
                 }
@@ -524,7 +521,7 @@ impl ActorOverviewState {
             }
         }
 
-        // Group 2b: Cluster Singletons (`ClusterSingletonManager` & `ClusterSingletonProxy`)
+        // Group 2b: Cluster Singletons (`ClusterSingletonManager` & literal `ClusterSingletonProxy`)
         if !overview.singletons.is_empty() || !overview.singleton_proxies.is_empty() {
             let gkey = "group:singletons";
             let expanded = !self.collapsed_groups.contains(gkey);
@@ -542,40 +539,38 @@ impl ActorOverviewState {
                         .actor_name
                         .as_deref()
                         .and_then(|act_name| overview.actors.iter().find(|a| a.name == act_name));
-                    let has_children = linked_actor.is_some() || !s.proxies.is_empty();
-                    let s_exp = has_children && self.expanded_nodes.contains(&skey);
-                    self.node_locations.insert(skey.clone(), s.location.clone());
-                    let label = s
-                        .actor_name
-                        .as_deref()
+                    let has_proxies = !s.proxies.is_empty();
+                    let s_exp = has_proxies && self.expanded_nodes.contains(&skey);
+                    self.node_locations.insert(
+                        skey.clone(),
+                        linked_actor
+                            .map(|a| a.location.clone())
+                            .unwrap_or_else(|| s.location.clone()),
+                    );
+                    let label = linked_actor
+                        .map(|a| a.name.as_str())
+                        .or(s.actor_name.as_deref())
                         .or(s.singleton_name.as_deref())
                         .unwrap_or("ClusterSingleton");
-                    let detail = s
-                        .singleton_name
-                        .as_deref()
-                        .filter(|name| Some(*name) != s.actor_name.as_deref())
-                        .unwrap_or("Singleton");
+                    let detail = match (linked_actor, s.singleton_name.as_deref()) {
+                        (Some(act), Some(sname)) if sname != act.name => {
+                            format!("{} · {sname}", act.framework_label)
+                        }
+                        (Some(act), _) => format!("{} · Singleton", act.framework_label),
+                        (None, Some(sname)) if Some(sname) != s.actor_name.as_deref() => {
+                            sname.to_owned()
+                        }
+                        (None, _) => "Singleton".to_owned(),
+                    };
                     let mut node = TreeItem::new(&skey, label)
                         .parent(gkey)
                         .icon("star")
-                        .detail(detail);
-                    if has_children {
+                        .detail(&detail);
+                    if has_proxies {
                         node = node.expandable(s_exp);
                     }
                     items.push(node);
                     if s_exp {
-                        if let Some(act) = linked_actor {
-                            let mut visited = BTreeSet::new();
-                            self.push_actor_subtree(
-                                overview,
-                                act,
-                                Some(&skey),
-                                &skey,
-                                Some("Singleton"),
-                                &mut visited,
-                                &mut items,
-                            );
-                        }
                         for (idx, p) in s.proxies.iter().enumerate() {
                             let pkey = format!("{skey}:proxy:{idx}");
                             self.node_locations.insert(pkey.clone(), p.location.clone());
@@ -935,22 +930,24 @@ impl ProjectActorOverview {
                         }
                     }
                     SpawnKind::ClusterSharding => {
-                        let type_name = spawn
-                            .shard_type_name
-                            .clone()
-                            .unwrap_or_else(|| "ShardRegion".to_owned());
-                        let id = format!("{}#{}", type_name, spawn.call_range.start.line);
-                        overview.shard_regions.push(ShardRegionInfo {
-                            id,
-                            type_name,
-                            entity_actor_name: spawn.actor_class_name.clone(),
-                            is_proxy: spawn.is_proxy,
-                            registration_location: Location {
-                                path: path.clone(),
-                                range: spawn.call_range,
-                            },
-                            region_senders: Vec::new(),
-                        });
+                        if spawn.actor_class_name.is_some() || spawn.shard_type_name.is_some() {
+                            let type_name = spawn
+                                .shard_type_name
+                                .clone()
+                                .unwrap_or_else(|| "ShardRegion".to_owned());
+                            let id = format!("{}#{}#{}", path, spawn.call_range.start.line, type_name);
+                            overview.shard_regions.push(ShardRegionInfo {
+                                id,
+                                type_name,
+                                entity_actor_name: spawn.actor_class_name.clone(),
+                                is_proxy: spawn.is_proxy,
+                                registration_location: Location {
+                                    path: path.clone(),
+                                    range: spawn.call_range,
+                                },
+                                region_senders: Vec::new(),
+                            });
+                        }
                     }
                     SpawnKind::ClusterSingleton => {
                         let id = format!("{path}#{}", spawn.call_range.start.line);
@@ -966,18 +963,20 @@ impl ProjectActorOverview {
                         });
                     }
                     SpawnKind::ClusterSingletonProxy => {
-                        let spath = spawn
-                            .singleton_path
-                            .clone()
-                            .unwrap_or_else(|| "/user/singleton".to_owned());
-                        overview.singleton_proxies.push(SingletonProxyInfo {
-                            singleton_path: spath,
-                            proxy_name: spawn.actor_name_arg.clone(),
-                            location: Location {
-                                path: path.clone(),
-                                range: spawn.call_range,
-                            },
-                        });
+                        if spawn.actor_name_arg.is_some() || spawn.singleton_path.is_some() {
+                            let spath = spawn
+                                .singleton_path
+                                .clone()
+                                .unwrap_or_else(|| "/user/singleton".to_owned());
+                            overview.singleton_proxies.push(SingletonProxyInfo {
+                                singleton_path: spath,
+                                proxy_name: spawn.actor_name_arg.clone(),
+                                location: Location {
+                                    path: path.clone(),
+                                    range: spawn.call_range,
+                                },
+                            });
+                        }
                     }
                     SpawnKind::ContextChild | SpawnKind::FactoryCall => {}
                 }
@@ -1109,7 +1108,7 @@ fn actor_role_icon(actor: &OverviewActor, badge: Option<&str>) -> &'static str {
     }
     match badge {
         Some("Root") => "runnable-mark",
-        Some("Entity") => "module",
+        Some("Entity") | Some("ShardEntity") => "module",
         Some("Singleton") => "star",
         _ if actor.shard_base_hint.is_some() => "module",
         _ => "class",

@@ -1205,10 +1205,19 @@ fun startSharding(system: ActorSystem) {
     assert!(items.iter().any(|i| i.key == "group:hierarchy" && i.label == "Actor Hierarchy" && i.icon.as_deref() == Some("hierarchy")));
     assert!(items.iter().any(|i| i.key == "group:sharding" && i.label == "Cluster Sharding" && i.icon.as_deref() == Some("layers")));
     assert!(items.iter().any(|i| i.label == "SupervisorActor" && i.icon.as_deref() == Some("runnable-mark")));
-    assert!(items.iter().any(|i| i.label == "Player" && i.icon.as_deref() == Some("layers")));
+    assert!(items.iter().any(|i| {
+        i.label == "PlayerActor"
+            && !i.expandable
+            && i.parent.as_deref() == Some("group:sharding")
+            && i.icon.as_deref() == Some("module")
+    }));
     assert!(items.iter().any(|i| i.label == "InventoryActor" && !i.expandable && i.icon.as_deref() == Some("module") && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
 
-    // 2. Clicking a leaf Shard Actor (`InventoryActor`) or parent Actor (`SupervisorActor`) jumps directly to class.
+    // 2. Clicking a Shard Actor (`PlayerActor` / `InventoryActor`) or parent Actor (`SupervisorActor`) jumps directly to class.
+    let player_key = items.iter().find(|i| i.label == "PlayerActor").unwrap().key.clone();
+    plugin.handle("actors", ViewEvent::Activate(player_key), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, sharding_path);
+
     let inv_key = items.iter().find(|i| i.label == "InventoryActor").unwrap().key.clone();
     plugin.handle("actors", ViewEvent::Activate(inv_key), &host.invocation()).unwrap();
     assert_eq!(host.opened_locations().last().unwrap().0, sharding_path);
@@ -1217,22 +1226,7 @@ fun startSharding(system: ActorSystem) {
     plugin.handle("actors", ViewEvent::Select(sup_key.clone()), &host.invocation()).unwrap();
     assert_eq!(host.opened_locations().last().unwrap().0, supervisor_path);
 
-    // 3. Expand Shard `Player` -> shows `PlayerActor` as a direct leaf node (no verbose detail children).
-    let shard_key = items.iter().find(|i| i.label == "Player").unwrap().key.clone();
-    plugin.handle("actors", ViewEvent::Expand(shard_key.clone()), &host.invocation()).unwrap();
-    let view2 = plugin.render("actors", None, &host.invocation()).unwrap();
-    let Body::Tree(items2) = view2.body else { panic!() };
-    let player_node = items2
-        .iter()
-        .find(|i| i.label == "PlayerActor" && i.parent.as_deref() == Some(&shard_key))
-        .expect("PlayerActor under Player");
-    assert!(!player_node.expandable);
-    assert!(items2.iter().any(|i| i.label == "Region Senders (1)" && i.parent.as_deref() == Some(&shard_key)));
-    let player_key = player_node.key.clone();
-    plugin.handle("actors", ViewEvent::Activate(player_key), &host.invocation()).unwrap();
-    assert_eq!(host.opened_locations().last().unwrap().0, sharding_path);
-
-    // 4. Expand `SupervisorActor` -> shows child `WorkerActor` as a direct leaf node, no Dispatchers/Handles clutter.
+    // 3. Expand `SupervisorActor` -> shows child `WorkerActor` as a direct leaf node, no Dispatchers/Handles clutter.
     plugin.handle("actors", ViewEvent::Expand(sup_key.clone()), &host.invocation()).unwrap();
     let view3 = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(items3) = view3.body else { panic!() };
@@ -1245,7 +1239,7 @@ fun startSharding(system: ActorSystem) {
     plugin.handle("actors", ViewEvent::Activate(worker_key), &host.invocation()).unwrap();
     assert_eq!(host.opened_locations().last().unwrap().0, supervisor_path);
 
-    // 5. Toggle to Flat mode and refresh.
+    // 4. Toggle to Flat mode and refresh.
     plugin.handle("actors", ViewEvent::Button("toggle-mode".into()), &host.invocation()).unwrap();
     let flat_view = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(flat_items) = flat_view.body else { panic!() };
@@ -1295,16 +1289,22 @@ fun startSingleton(system: ActorSystem) {
     assert!(items.iter().any(|i| i.key == "group:singletons" && i.label == "Cluster Singletons"));
     let s_item = items
         .iter()
-        .find(|i| i.label == "GlobalClockActor" && i.detail.as_deref() == Some("globalClock"))
+        .find(|i| {
+            i.label == "GlobalClockActor"
+                && i.parent.as_deref() == Some("group:singletons")
+                && i.detail.as_deref().unwrap_or("").contains("globalClock")
+        })
         .expect("Singleton node");
     let skey = s_item.key.clone();
+
+    // Clicking Singleton Actor (`GlobalClockActor`) jumps directly to its class definition (line 5).
+    plugin.handle("actors", ViewEvent::Select(skey.clone()), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, singleton_path);
+    assert_eq!(host.opened_locations().last().unwrap().1, 5);
 
     plugin.handle("actors", ViewEvent::Expand(skey.clone()), &host.invocation()).unwrap();
     let view2 = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(items2) = view2.body else { panic!() };
-    assert!(items2
-        .iter()
-        .any(|i| i.parent.as_deref() == Some(&skey) && i.label == "GlobalClockActor"));
     let proxy_item = items2
         .iter()
         .find(|i| i.parent.as_deref() == Some(&skey) && i.label == "globalClockProxy")
@@ -1635,39 +1635,43 @@ object HelperCaller {
 }
 
 #[test]
-fn overview_detects_wrapper_sharding_and_distinct_qualified_singleton_proxies() {
+fn overview_displays_actor_classes_for_sharding_and_singletons_without_project_enums() {
     let host = MockHost::install().with_capabilities(&["project.read"]);
     host.set_project_root(Some("/proj"));
 
-    let path = "/proj/fc-home/src/main/kotlin/com/acme/ComHome.kt";
+    let path = "/proj/fc-world/src/main/kotlin/com/acme/ComWorld.kt";
     let src = r#"package com.acme
-import org.apache.pekko.actor.{AbstractActor, ActorSystem, Props}
-import org.apache.pekko.cluster.singleton.ClusterSingletonProxy
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, PoisonPill, Props}
+import org.apache.pekko.cluster.singleton.{ClusterSingletonManager, ClusterSingletonProxy}
 
 abstract class ShardManagedActor : AbstractActor()
 class Worker : AbstractActor() {
     companion object { fun props(n: String): Props = Props.create(Worker::class.java) }
     override fun createReceive(): Receive = receiveBuilder().build()
 }
-class PlayerActor : ShardManagedActor() {
-    companion object { fun props(): Props = Props.create(PlayerActor::class.java) }
+class WorldActor : ShardManagedActor() {
+    companion object { fun props(): Props = Props.create(WorldActor::class.java) }
     override fun preStart() { context.actorOf(Worker.props("db")) }
     override fun createReceive(): Receive = receiveBuilder().build()
 }
+class AlliCoordinatorActor : AbstractActor() {
+    companion object { fun props(): Props = Props.create(AlliCoordinatorActor::class.java) }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
 fun boot(actorSystem: ActorSystem) {
-    startShardRegion(SlotEntityType.PLAYER, PlayerActor.props(), 1, 0.1)
-    val worldProxy = shardRef(SlotEntityType.WORLD)
+    startShardRegion(SlotEntityType.WORLD, WorldActor.props(), 1, 0.1)
+    val playerProxy = shardRef(SlotEntityType.PLAYER)
+    val alliCoordinatorManager = actorSystem.actorOf(
+        ClusterSingletonManager.props(AlliCoordinatorActor.props(), PoisonPill.getInstance(), mgrSettings),
+        AlliCoordinatorRef.MANAGER_NAME,
+    )
     val alliCoordinatorProxy = actorSystem.actorOf(
         ClusterSingletonProxy.props(AlliCoordinatorRef.MANAGER_PATH, proxySettings),
         AlliCoordinatorRef.PROXY_NAME,
     )
-    val navCoordinatorProxy = actorSystem.actorOf(
-        ClusterSingletonProxy.props(NavCoordinatorRef.MANAGER_PATH, proxySettings),
-        NavCoordinatorRef.PROXY_NAME,
-    )
 }
 "#;
-    host.add_file("/proj/fc-home/build.gradle.kts", "");
+    host.add_file("/proj/fc-world/build.gradle.kts", "");
     host.add_file(path, src);
     host.open_editor(path, "kotlin", src, &[]);
 
@@ -1676,17 +1680,17 @@ fun boot(actorSystem: ActorSystem) {
     let Body::Tree(items) = view.body else { panic!() };
 
     assert!(items.iter().any(|i| {
-        i.label == "SlotEntityType.PLAYER" && i.detail.as_deref() == Some("ShardRegion -> PlayerActor")
+        i.parent.as_deref() == Some("group:sharding")
+            && i.label == "WorldActor"
+            && i.icon.as_deref() == Some("module")
     }));
     assert!(items.iter().any(|i| {
-        i.label == "SlotEntityType.WORLD" && i.detail.as_deref() == Some("ShardRegion Proxy")
+        i.parent.as_deref() == Some("group:singletons")
+            && i.label == "AlliCoordinatorActor"
+            && !i.expandable
+            && i.icon.as_deref() == Some("star")
     }));
-    assert!(items.iter().any(|i| {
-        i.label == "AlliCoordinatorRef.PROXY_NAME"
-            && i.detail.as_deref() == Some("Proxy -> AlliCoordinatorRef.MANAGER_PATH")
-    }));
-    assert!(items.iter().any(|i| {
-        i.label == "NavCoordinatorRef.PROXY_NAME"
-            && i.detail.as_deref() == Some("Proxy -> NavCoordinatorRef.MANAGER_PATH")
+    assert!(items.iter().all(|i| {
+        !i.label.contains("SlotEntityType") && !i.label.contains("AlliCoordinatorRef")
     }));
 }
