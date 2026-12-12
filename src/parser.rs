@@ -1915,8 +1915,7 @@ fn scan_props_factories(
                     let body_bounds = if tokens.get(cur).map(|t| t.text) == Some("{") {
                         matching_delimiter(tokens, cur, "{", "}").map(|end| (cur, end))
                     } else if tokens.get(cur).map(|t| t.text) == Some("=") {
-                        let end = find_expr_body_end(text, tokens, cur + 1);
-                        Some((cur + 1, end))
+                        find_expr_body_end(text, tokens, cur + 1).map(|end| (cur + 1, end))
                     } else {
                         None
                     };
@@ -1961,8 +1960,7 @@ fn scan_props_factories(
                     let body_bounds = if tokens.get(cur).map(|t| t.text) == Some("{") {
                         matching_delimiter(tokens, cur, "{", "}").map(|end| (cur, end))
                     } else {
-                        let end = find_expr_body_end(text, tokens, cur);
-                        (cur <= end).then_some((cur, end))
+                        find_expr_body_end(text, tokens, cur).map(|end| (cur, end))
                     };
                     let name = name_tok.clean_ident();
                     let name_hint = matches!(name, "props" | "createProps" | "actorProps");
@@ -1987,7 +1985,7 @@ fn scan_props_factories(
             let owner_name = type_stack.last().map(|s| s.name.clone()).unwrap_or_default();
             let param_slice = &tokens[open_p + 1..close_p];
             let params = extract_param_names(param_slice, lang);
-            let body_toks = &tokens[b_start..=b_end.min(tokens.len() - 1)];
+            let body_toks = &tokens[b_start..=b_end];
             let param_roles = infer_param_roles(
                 text,
                 param_slice,
@@ -2009,7 +2007,7 @@ fn scan_props_factories(
                 param_roles,
                 name_range: positions.range(name_tok.start, name_tok.end),
                 body_start_byte: tokens[b_start].start,
-                body_end_byte: tokens[b_end.min(tokens.len() - 1)].end,
+                body_end_byte: tokens[b_end].end,
             });
             i = b_start;
             continue;
@@ -2021,7 +2019,7 @@ fn scan_props_factories(
     out
 }
 
-fn find_expr_body_end(text: &str, tokens: &[Token<'_>], start_idx: usize) -> usize {
+fn find_expr_body_end(text: &str, tokens: &[Token<'_>], start_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut k = start_idx;
     while k < tokens.len() {
@@ -2030,22 +2028,22 @@ fn find_expr_body_end(text: &str, tokens: &[Token<'_>], start_idx: usize) -> usi
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" => {
                 if depth == 0 {
-                    return k.saturating_sub(1).max(start_idx);
+                    return (k > start_idx).then(|| k - 1);
                 }
                 depth -= 1;
             }
-            ";" if depth == 0 => return k.saturating_sub(1).max(start_idx),
+            ";" if depth == 0 => return (k > start_idx).then(|| k - 1),
             _ => {}
         }
         if depth == 0 && k > start_idx {
             let gap = &text[tokens[k - 1].end..t.start];
             if gap.contains('\n') && !matches!(tokens[k - 1].text, "." | "=" | "(" | "," | "+") && !matches!(t.text, ".") {
-                return k - 1;
+                return Some(k - 1);
             }
         }
         k += 1;
     }
-    tokens.len().saturating_sub(1)
+    (start_idx < tokens.len()).then(|| tokens.len() - 1)
 }
 
 fn extract_param_names(param_tokens: &[Token<'_>], lang: SourceLang) -> Vec<String> {
@@ -3009,8 +3007,8 @@ fn scan_state_handlers_and_transitions(
                                 {
                                     Some((name_tok, cur, close_b))
                                 } else if body.get(cur).map(|t| t.text) == Some("=") {
-                                    let end = find_expr_body_end(text, body, cur + 1);
-                                    Some((name_tok, cur + 1, end))
+                                    find_expr_body_end(text, body, cur + 1)
+                                        .map(|end| (name_tok, cur + 1, end))
                                 } else {
                                     None
                                 }
@@ -3032,8 +3030,9 @@ fn scan_state_handlers_and_transitions(
                                     cur += 1;
                                 }
                             }
-                            if body.get(cur).map(|t| t.text) == Some("=") {
-                                let end = find_expr_body_end(text, body, cur + 1);
+                            if body.get(cur).map(|t| t.text) == Some("=")
+                                && let Some(end) = find_expr_body_end(text, body, cur + 1)
+                            {
                                 let has_rb = body[cur + 1..=end]
                                     .iter()
                                     .any(|t| t.is_ident() && t.text == "receiveBuilder");
@@ -3081,8 +3080,7 @@ fn scan_state_handlers_and_transitions(
                                 {
                                     Some((name_tok, cur, close_b))
                                 } else {
-                                    let end = find_expr_body_end(text, body, cur);
-                                    (cur <= end).then_some((name_tok, cur, end))
+                                    find_expr_body_end(text, body, cur).map(|end| (name_tok, cur, end))
                                 }
                             } else {
                                 None
@@ -3101,7 +3099,7 @@ fn scan_state_handlers_and_transitions(
                             name: sname.to_owned(),
                             name_range: positions.range(name_tok.start, name_tok.end),
                             body_start_byte: body[b_start].start,
-                            body_end_byte: body[b_end.min(body.len() - 1)].end,
+                            body_end_byte: body[b_end].end,
                         });
                     }
                 }

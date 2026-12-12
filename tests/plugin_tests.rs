@@ -101,6 +101,25 @@ public class PaymentActor extends AbstractLoggingActor {
 }
 
 #[test]
+fn kotlin_diagnostics_accept_unfinished_props_factory_bodies() {
+    let _host = MockHost::install();
+    for return_type in [": Props", ""] {
+        for suffix in ["", "\n", "\n}"] {
+            let source = format!("import akka.actor.Props\nobject Factory {{ fun props(){return_type} ={suffix}");
+            let doc = Document {
+                path: "/proj/src/main/kotlin/com/acme/Factory.kt".into(),
+                language: "kotlin".into(),
+                version: 1,
+                text: source,
+            };
+
+            let mut plugin = AkkaPekkoPlugin::default();
+            assert!(plugin.diagnostics(&doc).is_empty(), "{}", doc.text);
+        }
+    }
+}
+
+#[test]
 fn kotlin_pekko_diagnostics_quickfix_and_gutter() {
     let _host = MockHost::install();
     let src = r#"package com.acme
