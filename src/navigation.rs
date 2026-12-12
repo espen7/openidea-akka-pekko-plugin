@@ -58,7 +58,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
             .map_or("", |a| a.name.as_str());
         actions.push(GutterAction {
             line: st.name_range.start.line,
-            icon: Some("icons/actor.svg".to_owned()),
+            icon: Some("implemented".to_owned()),
             tooltip: format!("Actor state `{}` — Click to find become() callers", st.name),
             command: CMD_SHOW_BEHAVIOR_TRANSITIONS.to_owned(),
             argument: Some(format!(
@@ -76,7 +76,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 .map_or("", |a| a.name.as_str());
             actions.push(GutterAction {
                 line: tr.line,
-                icon: Some("icons/actor.svg".to_owned()),
+                icon: Some("navigate".to_owned()),
                 tooltip: format!("Transition `become({target})` — Click to jump to state handler"),
                 command: CMD_SHOW_BEHAVIOR_TRANSITIONS.to_owned(),
                 argument: Some(format!(
@@ -95,7 +95,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         {
             actions.push(GutterAction {
                 line: handler.line,
-                icon: Some("icons/actor.svg".to_owned()),
+                icon: Some("vcs-incoming".to_owned()),
                 tooltip: format!(
                     "Handles `{}` — Click to find tell/ask send sites",
                     handler.message_type
@@ -114,7 +114,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         {
             actions.push(GutterAction {
                 line: send.line,
-                icon: Some("icons/actor.svg".to_owned()),
+                icon: Some("vcs-outgoing".to_owned()),
                 tooltip: format!(
                     "Sends `{}` — Click to find Actor handlers",
                     send.message_type
@@ -136,7 +136,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 }) {
                     actions.push(GutterAction {
                         line: op.line,
-                        icon: Some("icons/actor.svg".to_owned()),
+                        icon: Some("vcs-outgoing".to_owned()),
                         tooltip: format!(
                             "Publishes `{}` ({}) — Click to find subscribers & handlers",
                             op.event_type, op.bus_kind
@@ -154,7 +154,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 }) {
                     actions.push(GutterAction {
                         line: op.line,
-                        icon: Some("icons/actor.svg".to_owned()),
+                        icon: Some("vcs-incoming".to_owned()),
                         tooltip: format!(
                             "Subscribes `{}` ({}) — Click to find publish sites",
                             op.event_type, op.bus_kind
@@ -179,7 +179,7 @@ fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         if entry.looks_like_dispatcher {
             actions.push(GutterAction {
                 line: entry.key_range.start.line,
-                icon: Some("icons/actor.svg".to_owned()),
+                icon: Some("navigate".to_owned()),
                 tooltip: format!("Dispatcher `{}` — Click to find code usages", entry.leaf_key),
                 command: CMD_SHOW_HOCON_USAGES.to_owned(),
                 argument: Some(format!(
@@ -190,7 +190,7 @@ fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         } else if entry.looks_like_mailbox {
             actions.push(GutterAction {
                 line: entry.key_range.start.line,
-                icon: Some("icons/actor.svg".to_owned()),
+                icon: Some("navigate".to_owned()),
                 tooltip: format!("Mailbox `{}` — Click to find code usages", entry.leaf_key),
                 command: CMD_SHOW_HOCON_USAGES.to_owned(),
                 argument: Some(format!(
@@ -204,7 +204,7 @@ fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
     for cref in &parsed.class_refs {
         actions.push(GutterAction {
             line: cref.range.start.line,
-            icon: Some("icons/actor.svg".to_owned()),
+            icon: Some("navigate".to_owned()),
             tooltip: format!("Click to find references to `{}`", cref.simple_name),
             command: CMD_SHOW_HOCON_USAGES.to_owned(),
             argument: Some(format!(

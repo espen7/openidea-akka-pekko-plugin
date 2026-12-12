@@ -398,7 +398,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Actor Hierarchy")
-                    .icon("hierarchy")
+                    .icon("folder")
                     .detail(&format!("{} root(s)", hierarchy_roots.len()))
                     .expandable(expanded),
             );
@@ -437,7 +437,7 @@ impl ActorOverviewState {
             let count = visible_regions.len() + sharding_fallback_actors.len();
             items.push(
                 TreeItem::new(gkey, "Cluster Sharding")
-                    .icon("layers")
+                    .icon("folder")
                     .detail(&format!("{count} shard(s)"))
                     .expandable(expanded),
             );
@@ -528,7 +528,7 @@ impl ActorOverviewState {
             let count = overview.singletons.len() + overview.singleton_proxies.len();
             items.push(
                 TreeItem::new(gkey, "Cluster Singletons")
-                    .icon("star")
+                    .icon("folder")
                     .detail(&format!("{count} item(s)"))
                     .expandable(expanded),
             );
@@ -604,7 +604,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Standalone Actors")
-                    .icon("package")
+                    .icon("folder")
                     .detail(&format!("{} actor(s)", standalone_actors.len()))
                     .expandable(expanded),
             );
@@ -630,7 +630,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "EventStream / EventBus")
-                    .icon("bell")
+                    .icon("folder")
                     .detail(&format!("{} event(s)", overview.event_channels.len()))
                     .expandable(expanded),
             );
@@ -682,7 +682,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Routers")
-                    .icon("stream-trace")
+                    .icon("folder")
                     .detail(&format!("{} router(s)", overview.routers.len()))
                     .expandable(expanded),
             );
