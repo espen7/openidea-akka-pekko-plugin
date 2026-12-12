@@ -1,7 +1,7 @@
 //! Gutter navigation, Code <-> HOCON Go to Definition, and cross-file usage queries.
 
 use crate::hocon::{HoconCache, is_hocon_document, parse_hocon};
-use crate::parser::{HoconRefKind, PropsHelperArg, SourceLang, parse_source};
+use crate::parser::{EventOpKind, HoconRefKind, PropsHelperArg, SourceLang, parse_source};
 use openidea_plugin::language_features::{Document as FeatureDocument, GutterAction};
 use openidea_plugin::providers::Document;
 use openidea_plugin::{
@@ -119,6 +119,49 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 command: CMD_SHOW_MESSAGE_HANDLERS.to_owned(),
                 argument: Some(arg),
             });
+        }
+    }
+
+    for op in &parsed.event_bus_ops {
+        let arg = format!("{}|{}|{}", doc.path, op.line, op.event_type);
+        match op.kind {
+            EventOpKind::Publish => {
+                if !actions.iter().any(|a| {
+                    a.line == op.line
+                        && a.command == CMD_SHOW_MESSAGE_HANDLERS
+                        && a.argument.as_deref() == Some(&arg)
+                }) {
+                    actions.push(GutterAction {
+                        line: op.line,
+                        icon: Some("icons/actor.svg".to_owned()),
+                        tooltip: format!(
+                            "Publishes `{}` ({}) — Click to find subscribers & handlers",
+                            op.event_type, op.bus_kind
+                        ),
+                        command: CMD_SHOW_MESSAGE_HANDLERS.to_owned(),
+                        argument: Some(arg),
+                    });
+                }
+            }
+            EventOpKind::Subscribe => {
+                if !actions.iter().any(|a| {
+                    a.line == op.line
+                        && a.command == CMD_SHOW_MESSAGE_SENDERS
+                        && a.argument.as_deref() == Some(&arg)
+                }) {
+                    actions.push(GutterAction {
+                        line: op.line,
+                        icon: Some("icons/actor.svg".to_owned()),
+                        tooltip: format!(
+                            "Subscribes `{}` ({}) — Click to find publish sites",
+                            op.event_type, op.bus_kind
+                        ),
+                        command: CMD_SHOW_MESSAGE_SENDERS.to_owned(),
+                        argument: Some(arg),
+                    });
+                }
+            }
+            EventOpKind::Unsubscribe => {}
         }
     }
 
@@ -689,7 +732,12 @@ pub fn find_message_send_sites(project: &Project, msg_type: &str) -> Result<Vec<
         let Ok(text) = project.read_file(&path) else {
             continue;
         };
-        if !(text.contains("tell") || text.contains("ask") || text.contains('!') || text.contains('?')) {
+        if !(text.contains("tell")
+            || text.contains("ask")
+            || text.contains("publish")
+            || text.contains('!')
+            || text.contains('?'))
+        {
             continue;
         }
         let Some(lang) = SourceLang::from_path(&path) else {
@@ -707,6 +755,21 @@ pub fn find_message_send_sites(project: &Project, msg_type: &str) -> Result<Vec<
                     sites.push(SpawnSite {
                         path: path.clone(),
                         range: s.call_range,
+                        preview,
+                    });
+                }
+            }
+        }
+        for op in parsed.event_bus_ops {
+            if op.kind == EventOpKind::Publish && op.event_type == msg_type {
+                let preview = lines.get(op.line as usize).map_or("", |l| l.trim()).to_owned();
+                if !sites
+                    .iter()
+                    .any(|existing: &SpawnSite| existing.path == path && existing.range.start.line == op.line)
+                {
+                    sites.push(SpawnSite {
+                        path: path.clone(),
+                        range: op.call_range,
                         preview,
                     });
                 }
@@ -759,6 +822,26 @@ pub fn find_message_handler_sites(project: &Project, msg_type: &str) -> Result<V
                     sites.push(SpawnSite {
                         path: path.clone(),
                         range: h.type_range,
+                        preview,
+                    });
+                }
+            }
+        }
+        for op in parsed.event_bus_ops {
+            if op.kind == EventOpKind::Subscribe && op.event_type == msg_type {
+                let line_text = lines.get(op.line as usize).map_or("", |l| l.trim());
+                let actor_label = op
+                    .enclosing_actor_index
+                    .and_then(|idx| parsed.actors.get(idx))
+                    .map_or("subscribe", |a| a.name.as_str());
+                let preview = format!("{actor_label} [subscribe] — {line_text}");
+                if !sites
+                    .iter()
+                    .any(|existing: &SpawnSite| existing.path == path && existing.range.start.line == op.line)
+                {
+                    sites.push(SpawnSite {
+                        path: path.clone(),
+                        range: op.range,
                         preview,
                     });
                 }

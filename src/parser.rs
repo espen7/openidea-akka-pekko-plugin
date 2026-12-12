@@ -440,6 +440,25 @@ pub struct MessageHandler {
     pub line: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventOpKind {
+    Publish,
+    Subscribe,
+    Unsubscribe,
+}
+
+/// Akka/Pekko `EventStream` or `EventBus` publish/subscribe operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventBusOp {
+    pub kind: EventOpKind,
+    pub bus_kind: &'static str,
+    pub event_type: String,
+    pub range: Range,
+    pub call_range: Range,
+    pub line: u32,
+    pub enclosing_actor_index: Option<usize>,
+}
+
 /// Static / companion / object factory method returning `Props`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropsFactoryDecl {
@@ -509,6 +528,7 @@ pub struct ParsedFile {
     pub hocon_refs: Vec<HoconCodeRef>,
     pub send_calls: Vec<SendCall>,
     pub message_handlers: Vec<MessageHandler>,
+    pub event_bus_ops: Vec<EventBusOp>,
 }
 
 pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
@@ -575,6 +595,7 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
     let send_calls = scan_send_calls(text, &tokens, lang, &frameworks, &actors, &mut positions);
     let message_handlers =
         scan_message_handlers(&tokens, lang, &actors, &state_handlers, &mut positions);
+    let event_bus_ops = scan_event_bus_ops(&tokens, lang, &frameworks, &actors, &mut positions);
 
     ParsedFile {
         package,
@@ -596,6 +617,7 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         hocon_refs,
         send_calls,
         message_handlers,
+        event_bus_ops,
     }
 }
 
@@ -3850,6 +3872,120 @@ fn extract_scala_case_type(
     None
 }
 
+fn scan_event_bus_ops(
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    frameworks: &DetectedFrameworks,
+    actors: &[ActorClass],
+    positions: &mut Positions<'_>,
+) -> Vec<EventBusOp> {
+    if frameworks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut local_var_types: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+
+    let enclosing_actor = |byte_start: usize, byte_end: usize| -> Option<usize> {
+        actors
+            .iter()
+            .position(|a| byte_start >= a.body_start_byte && byte_end <= a.body_end_byte)
+    };
+
+    while i < tokens.len() {
+        if let Some((var_name, ty_name)) = match_typed_var_decl(tokens, i, lang) {
+            upsert_local_var(&mut local_var_types, var_name, ty_name);
+        }
+
+        if tokens[i].text == "."
+            && let Some(method_tok) = tokens
+                .get(i + 1)
+                .filter(|t| t.is_ident() && matches!(t.text, "publish" | "subscribe" | "unsubscribe"))
+            && tokens.get(i + 2).is_some_and(|t| t.text == "(")
+            && let Some(close) = matching_delimiter(tokens, i + 2, "(", ")")
+            && let Some(bus_kind) = detect_event_bus_receiver(tokens, i + 1)
+        {
+            let args = split_top_level_args(&tokens[i + 3..close]);
+            let op_kind = match method_tok.text {
+                "publish" => EventOpKind::Publish,
+                "subscribe" => EventOpKind::Subscribe,
+                _ => EventOpKind::Unsubscribe,
+            };
+
+            let extracted = match op_kind {
+                EventOpKind::Publish => args
+                    .first()
+                    .and_then(|a| extract_sent_message_type(a, lang, &local_var_types, positions)),
+                EventOpKind::Subscribe | EventOpKind::Unsubscribe => {
+                    // `subscribe(subscriber, Event.class)` (2 args) or 1-arg `unsubscribe(subscriber)`
+                    let target_arg = args.get(1);
+                    target_arg.and_then(|a| {
+                        let (cls, rng) = extract_any_class_literal(a, lang, positions);
+                        if let (Some(name), Some(range)) = (cls, rng) {
+                            (!is_ignored_message_type(&name)).then_some((name, range))
+                        } else {
+                            extract_sent_message_type(a, lang, &local_var_types, positions)
+                        }
+                    })
+                }
+            };
+
+            if let Some((event_type, range)) = extracted {
+                let chain_start = find_event_bus_chain_start(tokens, i);
+                let call_range = positions.range(tokens[chain_start].start, tokens[close].end);
+                out.push(EventBusOp {
+                    kind: op_kind,
+                    bus_kind,
+                    event_type,
+                    range,
+                    line: call_range.start.line,
+                    call_range,
+                    enclosing_actor_index: enclosing_actor(tokens[chain_start].start, tokens[close].end),
+                });
+            }
+
+            i = close + 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn detect_event_bus_receiver(tokens: &[Token<'_>], dot_idx: usize) -> Option<&'static str> {
+    let recv = prev_receiver_ident(tokens, dot_idx)?;
+    let lower = recv.to_ascii_lowercase();
+    if lower == "eventstream" || lower == "geteventstream" {
+        return Some("eventStream");
+    }
+    if lower.contains("eventbus") || lower == "bus" {
+        return Some("eventBus");
+    }
+    None
+}
+
+fn find_event_bus_chain_start(tokens: &[Token<'_>], dot_idx: usize) -> usize {
+    let mut k = dot_idx;
+    while k >= 2 {
+        if tokens[k - 1].text == "." && tokens[k - 2].is_ident() {
+            k -= 2;
+        } else if tokens[k - 1].text == "."
+            && tokens[k - 2].text == ")"
+            && let Some(open) = (0..=k - 2).rev().find(|&p| tokens[p].text == "(")
+            && open > 0
+            && tokens[open - 1].is_ident()
+        {
+            k = open - 1;
+        } else {
+            break;
+        }
+    }
+    k
+}
+
 fn is_ignored_message_type(name: &str) -> bool {
     matches!(
         name,
@@ -4275,5 +4411,32 @@ fun bootSingleton(system: ActorSystem) {
             parsed.spawn_calls[1].actor_name_arg.as_deref(),
             Some("globalSeqProxy")
         );
+    }
+
+    #[test]
+    fn parses_event_stream_and_event_bus_publish_subscribe() {
+        let src = r#"package com.acme
+import org.apache.pekko.actor.AbstractActor
+
+class AuditActor : AbstractActor() {
+    override fun preStart() {
+        context.system.eventStream.subscribe(self, OrderCreated::class.java)
+    }
+
+    override fun createReceive(): Receive = receiveBuilder()
+        .match(OrderCreated::class.java) { _ ->
+            eventBus.publish(AuditLogged("ok"))
+        }
+        .build()
+}
+"#;
+        let parsed = parse_source(src, SourceLang::Kotlin);
+        assert_eq!(parsed.event_bus_ops.len(), 2);
+        assert_eq!(parsed.event_bus_ops[0].kind, EventOpKind::Subscribe);
+        assert_eq!(parsed.event_bus_ops[0].bus_kind, "eventStream");
+        assert_eq!(parsed.event_bus_ops[0].event_type, "OrderCreated");
+        assert_eq!(parsed.event_bus_ops[1].kind, EventOpKind::Publish);
+        assert_eq!(parsed.event_bus_ops[1].bus_kind, "eventBus");
+        assert_eq!(parsed.event_bus_ops[1].event_type, "AuditLogged");
     }
 }

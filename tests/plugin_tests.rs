@@ -1339,3 +1339,117 @@ fun startSingleton(system: ActorSystem) {
     assert_eq!(host.opened_locations().last().unwrap().0, singleton_path);
     assert_eq!(host.opened_locations().last().unwrap().1, 18);
 }
+
+#[test]
+fn event_stream_bidirectional_gutter_and_overview() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let pub_path = "/proj/src/main/java/com/acme/OrderService.java";
+    let pub_src = r#"package com.acme;
+import akka.actor.ActorSystem;
+
+public class OrderService {
+    public void emit(ActorSystem system) {
+        system.eventStream().publish(new OrderPaid("100"));
+    }
+}
+"#;
+
+    let sub_path = "/proj/src/main/kotlin/com/acme/AuditActor.kt";
+    let sub_src = r#"package com.acme
+
+import akka.actor.AbstractActor
+
+class AuditActor : AbstractActor() {
+    override fun preStart() {
+        context.system.eventStream.subscribe(self, OrderPaid::class.java)
+    }
+
+    override fun createReceive(): Receive = receiveBuilder()
+        .match(OrderPaid::class.java) { _ -> }
+        .build()
+}
+"#;
+
+    host.add_file(pub_path, pub_src);
+    host.add_file(sub_path, sub_src);
+    host.on_search(move |query, _limit| {
+        assert_eq!(query.pattern, "OrderPaid");
+        Ok(openidea_plugin::TextSearch {
+            matches: vec![
+                openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: pub_path.into(),
+                        range: Range::new(Position::new(5, 41), Position::new(5, 50)),
+                    },
+                    line: "        system.eventStream().publish(new OrderPaid(\"100\"));".into(),
+                },
+                openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: sub_path.into(),
+                        range: Range::new(Position::new(6, 51), Position::new(6, 60)),
+                    },
+                    line: "        context.system.eventStream.subscribe(self, OrderPaid::class.java)".into(),
+                },
+            ],
+            limit_hit: false,
+        })
+    });
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. Publish gutter jumps to AuditActor subscriber/handler (chooser or direct if 2 in same file).
+    let pub_markers = plugin.gutter_actions(&FeatureDocument {
+        path: pub_path.into(),
+        language: "java".into(),
+        version: 1,
+        text: pub_src.into(),
+    });
+    let pub_marker = pub_markers
+        .iter()
+        .find(|m| m.tooltip.contains("Publishes `OrderPaid`"))
+        .expect("publish gutter");
+    host.answer_next_prompt(Some(&["1"]));
+    plugin
+        .run_command(
+            &pub_marker.command,
+            &host.invocation(),
+            pub_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), sub_path);
+
+    // 2. Subscribe gutter jumps back to OrderService publish site.
+    let sub_markers = plugin.gutter_actions(&FeatureDocument {
+        path: sub_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: sub_src.into(),
+    });
+    let sub_marker = sub_markers
+        .iter()
+        .find(|m| m.tooltip.contains("Subscribes `OrderPaid`"))
+        .expect("subscribe gutter");
+    plugin
+        .run_command(
+            &sub_marker.command,
+            &host.invocation(),
+            sub_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), pub_path);
+
+    // 3. Tool Window shows EventStream / EventBus group and expands pub/sub nodes.
+    let view = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items) = view.body else { panic!() };
+    assert!(items.iter().any(|i| i.key == "group:events" && i.label == "EventStream / EventBus"));
+    let ev_item = items.iter().find(|i| i.label == "OrderPaid").unwrap();
+    assert_eq!(ev_item.detail.as_deref(), Some("1 pub · 1 sub"));
+    let ev_key = ev_item.key.clone();
+    plugin.handle("actors", ViewEvent::Expand(ev_key.clone()), &host.invocation()).unwrap();
+    let view2 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items2) = view2.body else { panic!() };
+    assert!(items2.iter().any(|i| i.parent.as_deref() == Some(&ev_key) && i.label == "Pub: OrderService.java"));
+    assert!(items2.iter().any(|i| i.parent.as_deref() == Some(&ev_key) && i.label == "Sub: AuditActor"));
+}

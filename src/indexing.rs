@@ -1,7 +1,7 @@
 //! Background document indexer publishing Actor/Type definitions, Props references, and HOCON edges.
 
 use crate::hocon::{is_hocon_document, parse_hocon};
-use crate::parser::{SourceLang, parse_source};
+use crate::parser::{EventOpKind, SourceLang, parse_source};
 use openidea_plugin::indexing::{Anchor, Document, Edges};
 
 pub fn index_document(doc: &Document) -> Edges {
@@ -93,6 +93,20 @@ pub fn index_document(doc: &Document) -> Edges {
             key: format!("msg-send#{}", send.message_type),
             range: send.range,
         });
+    }
+
+    for op in &parsed.event_bus_ops {
+        match op.kind {
+            EventOpKind::Publish => edges.definitions.push(Anchor {
+                key: format!("msg-send#{}", op.event_type),
+                range: op.range,
+            }),
+            EventOpKind::Subscribe => edges.definitions.push(Anchor {
+                key: format!("msg-handler#{}", op.event_type),
+                range: op.range,
+            }),
+            EventOpKind::Unsubscribe => {}
+        }
     }
 
     edges

@@ -3,7 +3,7 @@
 use crate::framework::ActorKind;
 use crate::hocon::{HoconCache, ProjectHoconIndex};
 use crate::navigation::{find_helper_arg_kind, project_of, resolve_constant_value};
-use crate::parser::{HoconRefKind, SendKind, SourceLang, SpawnKind, parse_source};
+use crate::parser::{EventOpKind, HoconRefKind, SendKind, SourceLang, SpawnKind, parse_source};
 use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent, Viewport};
 use openidea_plugin::{Error, Invocation, Location, Position, Project, Range, host};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -88,6 +88,12 @@ struct SingletonInfo {
 }
 
 #[derive(Clone, Debug, Default)]
+struct EventChannelInfo {
+    publishers: Vec<MessageEntry>,
+    subscribers: Vec<MessageEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ProjectActorOverview {
     root: String,
     generation: u64,
@@ -96,6 +102,7 @@ pub struct ProjectActorOverview {
     shard_regions: Vec<ShardRegionInfo>,
     singletons: Vec<SingletonInfo>,
     singleton_proxies: Vec<SingletonProxyInfo>,
+    event_channels: BTreeMap<String, EventChannelInfo>,
 }
 
 #[derive(Default)]
@@ -242,6 +249,7 @@ impl ActorOverviewState {
             && overview.shard_regions.is_empty()
             && overview.singletons.is_empty()
             && overview.singleton_proxies.is_empty()
+            && overview.event_channels.is_empty()
         {
             return Vec::new();
         }
@@ -521,6 +529,54 @@ impl ActorOverviewState {
             }
         }
 
+        // Group 4: EventStream / EventBus Channels
+        if !overview.event_channels.is_empty() {
+            let gkey = "group:events";
+            let expanded = !self.collapsed_groups.contains(gkey);
+            items.push(
+                TreeItem::new(gkey, "EventStream / EventBus")
+                    .detail(&format!("{} event(s)", overview.event_channels.len()))
+                    .expandable(expanded),
+            );
+            if expanded {
+                for (event_type, chan) in &overview.event_channels {
+                    let ekey = format!("event:{event_type}");
+                    let e_exp = self.expanded_nodes.contains(&ekey);
+                    let detail = format!(
+                        "{} pub · {} sub",
+                        chan.publishers.len(),
+                        chan.subscribers.len()
+                    );
+                    items.push(
+                        TreeItem::new(&ekey, event_type)
+                            .parent(gkey)
+                            .detail(&detail)
+                            .expandable(e_exp),
+                    );
+                    if e_exp {
+                        for (idx, p) in chan.publishers.iter().enumerate() {
+                            let pkey = format!("{ekey}:pub:{idx}");
+                            self.node_locations.insert(pkey.clone(), p.location.clone());
+                            items.push(
+                                TreeItem::new(&pkey, &format!("Pub: {}", p.message_type))
+                                    .parent(&ekey)
+                                    .detail(&p.detail),
+                            );
+                        }
+                        for (idx, s) in chan.subscribers.iter().enumerate() {
+                            let skey = format!("{ekey}:sub:{idx}");
+                            self.node_locations.insert(skey.clone(), s.location.clone());
+                            items.push(
+                                TreeItem::new(&skey, &format!("Sub: {}", s.message_type))
+                                    .parent(&ekey)
+                                    .detail(&s.detail),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         items
     }
 
@@ -757,6 +813,43 @@ impl ProjectActorOverview {
                 }
             }
 
+            // Collect `EventStream` / `EventBus` publish & subscribe ops.
+            for op in &parsed.event_bus_ops {
+                let actor_label = op
+                    .enclosing_actor_index
+                    .and_then(|idx| parsed.actors.get(idx))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| {
+                        path.rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(&path)
+                            .to_owned()
+                    });
+                let channel = overview
+                    .event_channels
+                    .entry(op.event_type.clone())
+                    .or_default();
+                match op.kind {
+                    EventOpKind::Publish => channel.publishers.push(MessageEntry {
+                        message_type: actor_label,
+                        detail: format!("{} · line {}", op.bus_kind, op.line + 1),
+                        location: Location {
+                            path: path.clone(),
+                            range: op.call_range,
+                        },
+                    }),
+                    EventOpKind::Subscribe => channel.subscribers.push(MessageEntry {
+                        message_type: actor_label,
+                        detail: format!("{} · line {}", op.bus_kind, op.line + 1),
+                        location: Location {
+                            path: path.clone(),
+                            range: op.range,
+                        },
+                    }),
+                    EventOpKind::Unsubscribe => {}
+                }
+            }
+
             // Collect `ClusterSharding.start` & `system.actorOf` registrations.
             for spawn in &parsed.spawn_calls {
                 match spawn.kind {
@@ -924,7 +1017,7 @@ impl ProjectActorOverview {
                     }
                 }
 
-                let handled_messages: Vec<MessageEntry> = parsed
+                let mut handled_messages: Vec<MessageEntry> = parsed
                     .message_handlers
                     .iter()
                     .filter(|h| h.actor_index == actor_idx)
@@ -938,7 +1031,22 @@ impl ProjectActorOverview {
                     })
                     .collect();
 
-                let sent_messages: Vec<MessageEntry> = parsed
+                for op in &parsed.event_bus_ops {
+                    if op.kind == EventOpKind::Subscribe
+                        && op.enclosing_actor_index == Some(actor_idx)
+                    {
+                        handled_messages.push(MessageEntry {
+                            message_type: op.event_type.clone(),
+                            detail: format!("subscribe ({}) · line {}", op.bus_kind, op.line + 1),
+                            location: Location {
+                                path: path.clone(),
+                                range: op.range,
+                            },
+                        });
+                    }
+                }
+
+                let mut sent_messages: Vec<MessageEntry> = parsed
                     .send_calls
                     .iter()
                     .filter(|s| s.enclosing_actor_index == Some(actor_idx))
@@ -958,6 +1066,21 @@ impl ProjectActorOverview {
                         }
                     })
                     .collect();
+
+                for op in &parsed.event_bus_ops {
+                    if op.kind == EventOpKind::Publish
+                        && op.enclosing_actor_index == Some(actor_idx)
+                    {
+                        sent_messages.push(MessageEntry {
+                            message_type: op.event_type.clone(),
+                            detail: format!("publish ({})", op.bus_kind),
+                            location: Location {
+                                path: path.clone(),
+                                range: op.call_range,
+                            },
+                        });
+                    }
+                }
 
                 let states: Vec<StateEntry> = parsed
                     .state_handlers
