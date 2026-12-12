@@ -21,11 +21,11 @@ Branch: `develop` (branched from `master` at `v0.1.0`)
   - [x] Parse `MessageHandler` (`receiveBuilder().match`/`matchEquals`, `instanceof`, Kotlin `when is`, Scala `case`)
   - [x] Bidirectional Gutter icons + `show-message-senders` / `show-message-handlers` + `DocumentIndexer` anchors
   - [x] Tests & commit
-- [ ] **Phase 4 — Actor Overview Tool Window (M3) & Release Prep**:
-  - [ ] Implement `src/overview.rs` (`ActorOverviewCache`, `Views` tree with `Actor Hierarchy` / `Cluster Sharding` / `Standalone Actors`, `Flat` mode, `Refresh`, jump-to-location)
-  - [ ] Register `[[contributes.views]]` (`location = "right"`) & `open-actor-overview` command
-  - [ ] Bump version to `0.2.0`, update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
-  - [ ] Final tests & commit
+- [x] **Phase 4 — Actor Overview Tool Window (M3) & Release Prep**:
+  - [x] Implement `src/overview.rs` (`ActorOverviewCache`, `Views` tree with `Actor Hierarchy` / `Cluster Sharding` / `Standalone Actors`, `Flat` mode, `Refresh`, jump-to-location)
+  - [x] Register `[[contributes.views]]` (`location = "right"`) & `open-actor-overview` command
+  - [x] Bump version to `0.2.0`, update `README.md`, run `cargo test --offline`, `openidea-plugin build`, `openidea-plugin check .`
+  - [x] Final tests & commit
 
 ## Notes
 - Last updated: 2026-12-11

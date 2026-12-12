@@ -1,15 +1,15 @@
 id = "espen7.akka-pekko"
 name = "Akka & Pekko"
-version = "0.1.0"
+version = "0.2.0"
 icon = "icons/plugin.svg"
-description = "Classic Actor and HOCON support for Akka and Apache Pekko across Java, Kotlin, and Scala: Gutter navigation, Props/HOCON bidirectional Go to Definition, dispatcher/config completion, and static inspections for sender() async capture, blocking calls, unsafe Props, LoggingAdapter, and serialization bindings."
+description = "Classic Actor and HOCON support for Akka and Apache Pekko across Java, Kotlin, and Scala: Gutter navigation, factory/sharding spawn tracking, custom props() & become() navigation, cross-file message flow, Actor Overview tool window, and static inspections."
 authors = ["espen7"]
 license = "Apache-2.0"
 homepage = "https://github.com/espen7/openidea-akka-pekko-plugin"
 categories = ["frameworks", "linters"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"
-activation = ["on-command:*"]
+activation = ["on-command:*", "on-view:actors"]
 
 [capabilities]
 required = ["project.read"]
@@ -53,3 +53,14 @@ category = "Akka & Pekko"
 id = "show-message-handlers"
 title = "Akka & Pekko: Find Message Handlers"
 category = "Akka & Pekko"
+
+[[contributes.commands]]
+id = "open-actor-overview"
+title = "Akka & Pekko: Open Actor Overview"
+category = "Akka & Pekko"
+
+[[contributes.views]]
+id = "actors"
+title = "Akka & Pekko"
+icon = "icons/actor.svg"
+location = "right"

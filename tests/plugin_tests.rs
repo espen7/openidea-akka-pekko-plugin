@@ -10,6 +10,7 @@ use openidea_plugin::language_features::{Document as FeatureDocument, LanguageFe
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::providers::{Document, Providers};
 use openidea_plugin::text::offset;
+use openidea_plugin::views::{Body, ViewEvent, Views};
 use openidea_plugin::{Plugin, Position, Range, SymbolInfo, TextEdit};
 
 fn apply_edits(text: &str, edits: &[TextEdit]) -> String {
@@ -1107,4 +1108,173 @@ class OrderActor : AbstractActor() {
         symbols: vec![],
     });
     assert!(ord_edges.definitions.iter().any(|a| a.key == "msg-handler#PlaceOrder"));
+}
+
+#[test]
+fn actor_overview_tool_window_hierarchy_sharding_and_protocols() {
+    let host = MockHost::install().with_capabilities(&["project.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let conf_path = "/proj/src/main/resources/application.conf";
+    let conf_src = r#"player-dispatcher {
+  type = Dispatcher
+  executor = "fork-join-executor"
+}
+"#;
+
+    let supervisor_path = "/proj/src/main/kotlin/com/acme/SupervisorActor.kt";
+    let supervisor_src = r#"package com.acme
+
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, Props}
+
+class SupervisorActor : AbstractActor() {
+    companion object {
+        fun props(): Props = Props.create(SupervisorActor::class.java)
+    }
+
+    override fun createReceive(): Receive {
+        context.actorOf(WorkerActor.props(), "worker-1")
+        return receiveBuilder().build()
+    }
+}
+
+class WorkerActor : AbstractActor() {
+    companion object {
+        fun props(): Props = Props.create(WorkerActor::class.java)
+    }
+
+    override fun createReceive(): Receive = idle()
+
+    private fun idle(): Receive = receiveBuilder()
+        .match(DoWork::class.java) { _ ->
+            sender.tell(WorkDone(), self)
+        }
+        .build()
+}
+
+fun bootAll(system: ActorSystem) {
+    system.actorOf(SupervisorActor.props(), "supervisor")
+}
+"#;
+
+    let sharding_path = "/proj/src/main/kotlin/com/acme/PlayerSharding.kt";
+    let sharding_src = r#"package com.acme
+
+import org.apache.pekko.actor.{AbstractActor, ActorSystem, Props}
+import org.apache.pekko.cluster.sharding.ClusterSharding
+
+object KeepAlive
+
+class PlayerActor : ShardManagedActor() {
+    companion object {
+        fun props(): Props = Props.create(PlayerActor::class.java)
+            .withDispatcher("player-dispatcher")
+    }
+
+    override fun createReceive(): Receive = receiveBuilder()
+        .matchEquals(KeepAlive) { }
+        .build()
+}
+
+class InventoryActor : ShardManagedActor() {
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+
+fun startSharding(system: ActorSystem) {
+    ClusterSharding.get(system).start("Player", PlayerActor.props(), settings, extractor)
+    val playerRegion = ClusterSharding.get(system).shardRegion("Player")
+    playerRegion.tell(KeepAlive, null)
+}
+"#;
+
+    host.add_file(conf_path, conf_src);
+    host.add_file(supervisor_path, supervisor_src);
+    host.add_file(sharding_path, sharding_src);
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. Initial render in Hierarchy mode shows Actor Hierarchy, Cluster Sharding, and status summary.
+    let view = plugin.render("actors", None, &host.invocation()).unwrap();
+    assert_eq!(
+        view.status.as_deref(),
+        Some("4 Actors · 0 Persistent · 1 ShardRegions")
+    );
+    let Body::Tree(items) = view.body else {
+        panic!("expected tree body");
+    };
+    assert!(items.iter().any(|i| i.key == "group:hierarchy" && i.label == "Actor Hierarchy"));
+    assert!(items.iter().any(|i| i.key == "group:sharding" && i.label == "Cluster Sharding"));
+    assert!(items.iter().any(|i| i.label == "SupervisorActor"));
+    assert!(items.iter().any(|i| i.label == "Shard: Player"));
+    assert!(items.iter().any(|i| i.label == "InventoryActor" && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
+
+    // 2. Expand Shard: Player -> expands PlayerActor -> expands Dispatchers -> activates dispatcher jump to `application.conf`.
+    let shard_key = items.iter().find(|i| i.label == "Shard: Player").unwrap().key.clone();
+    plugin.handle("actors", ViewEvent::Expand(shard_key.clone()), &host.invocation()).unwrap();
+    let view2 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items2) = view2.body else { panic!() };
+    let player_key = items2
+        .iter()
+        .find(|i| i.label == "PlayerActor" && i.parent.as_deref() == Some(&shard_key))
+        .expect("PlayerActor under Shard: Player")
+        .key
+        .clone();
+    assert!(items2.iter().any(|i| i.label == "Region Senders (1)" && i.parent.as_deref() == Some(&shard_key)));
+
+    plugin.handle("actors", ViewEvent::Expand(player_key.clone()), &host.invocation()).unwrap();
+    let view3 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items3) = view3.body else { panic!() };
+    let cfg_group = items3
+        .iter()
+        .find(|i| i.parent.as_deref() == Some(&player_key) && i.label.starts_with("Dispatchers"))
+        .expect("Dispatchers group")
+        .key
+        .clone();
+    plugin.handle("actors", ViewEvent::Expand(cfg_group.clone()), &host.invocation()).unwrap();
+    let view4 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items4) = view4.body else { panic!() };
+    let disp_item = items4
+        .iter()
+        .find(|i| i.parent.as_deref() == Some(&cfg_group) && i.label == "player-dispatcher")
+        .expect("player-dispatcher node");
+    plugin.handle("actors", ViewEvent::Activate(disp_item.key.clone()), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last(), Some(&(conf_path.into(), 0, 0)));
+
+    // 3. Expand SupervisorActor -> WorkerActor -> Handles & States -> activate `DoWork` handler.
+    let sup_key = items4.iter().find(|i| i.label == "SupervisorActor").unwrap().key.clone();
+    plugin.handle("actors", ViewEvent::Expand(sup_key.clone()), &host.invocation()).unwrap();
+    let view5 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items5) = view5.body else { panic!() };
+    let worker_key = items5
+        .iter()
+        .find(|i| i.parent.as_deref() == Some(&sup_key) && i.label == "WorkerActor")
+        .expect("WorkerActor child")
+        .key
+        .clone();
+    plugin.handle("actors", ViewEvent::Expand(worker_key.clone()), &host.invocation()).unwrap();
+    let view6 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items6) = view6.body else { panic!() };
+    let handles_group = items6
+        .iter()
+        .find(|i| i.parent.as_deref() == Some(&worker_key) && i.label.starts_with("Handles"))
+        .expect("Handles group")
+        .key
+        .clone();
+    plugin.handle("actors", ViewEvent::Expand(handles_group.clone()), &host.invocation()).unwrap();
+    let view7 = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(items7) = view7.body else { panic!() };
+    let dowork_item = items7
+        .iter()
+        .find(|i| i.parent.as_deref() == Some(&handles_group) && i.label == "DoWork")
+        .expect("DoWork item");
+    plugin.handle("actors", ViewEvent::Activate(dowork_item.key.clone()), &host.invocation()).unwrap();
+    assert_eq!(host.opened_locations().last().unwrap().0, supervisor_path);
+    assert_eq!(host.opened_locations().last().unwrap().1, 23);
+
+    // 4. Toggle to Flat mode and refresh.
+    plugin.handle("actors", ViewEvent::Button("toggle-mode".into()), &host.invocation()).unwrap();
+    let flat_view = plugin.render("actors", None, &host.invocation()).unwrap();
+    let Body::Tree(flat_items) = flat_view.body else { panic!() };
+    assert!(flat_items.iter().all(|i| !i.key.starts_with("group:")));
+    assert!(flat_items.iter().any(|i| i.label == "InventoryActor"));
 }
