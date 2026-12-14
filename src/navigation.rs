@@ -1631,6 +1631,8 @@ fn find_actor_ref_targets_in_file(
     let mut assign_sites = Vec::new();
     let mut type_stack: Vec<(String, usize)> = Vec::new();
     let mut var_types: Vec<(String, String, usize)> = Vec::new();
+    let mut shadowed_locals: Vec<(String, usize)> = Vec::new();
+    let mut pending_fn_params: Vec<String> = Vec::new();
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut pending_scope: Option<(usize, String)> = None;
@@ -1639,6 +1641,20 @@ fn find_actor_ref_targets_in_file(
         let tok = tokens[i];
         match tok.text {
             "(" => {
+                if paren_depth == 0
+                    && pending_scope.is_none()
+                    && i > 0
+                    && tokens[i - 1].is_ident()
+                    && ((i >= 2 && matches!(tokens[i - 2].text, "fun" | "def"))
+                        || tokens[i - 1].text == "constructor"
+                        || (lang == SourceLang::Java
+                            && i >= 2
+                            && tokens[i - 2].is_ident()
+                            && !matches!(tokens[i - 2].text, "new" | "return" | "throw")))
+                    && let Some(close_p) = crate::parser::matching_delimiter(&tokens, i, "(", ")")
+                {
+                    pending_fn_params = crate::parser::extract_param_names(&tokens[i + 1..close_p], lang);
+                }
                 paren_depth += 1;
                 continue;
             }
@@ -1653,18 +1669,36 @@ fn find_actor_ref_targets_in_file(
                 {
                     type_stack.push((scope_name.clone(), brace_depth));
                     pending_scope = None;
+                    pending_fn_params.clear();
+                } else {
+                    for pname in pending_fn_params.drain(..) {
+                        shadowed_locals.push((pname, brace_depth));
+                    }
+                    // Also record Kotlin/Scala lambda parameters `{ a, b -> ... }`.
+                    if matches!(lang, SourceLang::Kotlin | SourceLang::Scala) {
+                        for p in extract_lambda_param_names(&tokens, i + 1) {
+                            shadowed_locals.push((p, brace_depth));
+                        }
+                    }
                 }
                 continue;
             }
             "}" => {
                 brace_depth = brace_depth.saturating_sub(1);
+                pending_fn_params.clear();
                 while type_stack.last().is_some_and(|(_, d)| *d > brace_depth) {
                     type_stack.pop();
                 }
                 while var_types.last().is_some_and(|(_, _, d)| *d > brace_depth) {
                     var_types.pop();
                 }
+                while shadowed_locals.last().is_some_and(|(_, d)| *d > brace_depth) {
+                    shadowed_locals.pop();
+                }
                 continue;
+            }
+            ";" if paren_depth == 0 => {
+                pending_fn_params.clear();
             }
             _ => {}
         }
@@ -1677,6 +1711,7 @@ fn find_actor_ref_targets_in_file(
                 .get(i.wrapping_sub(1))
                 .is_some_and(|p| matches!(p.text, "." | ":"))
         {
+            pending_fn_params.clear();
             let is_companion = lang == SourceLang::Kotlin
                 && tok.text == "object"
                 && tokens
@@ -1753,12 +1788,48 @@ fn find_actor_ref_targets_in_file(
             ));
         }
 
+        // Track local variable declarations inside method/block scopes (`brace_depth > owner_depth`)
+        // so writes to a shadowing local variable do not resolve to the class field.
+        let owner_depth = type_stack.last().map(|(_, d)| *d).unwrap_or(0);
+        if paren_depth == 0 && brace_depth > owner_depth {
+            if matches!(lang, SourceLang::Kotlin | SourceLang::Scala)
+                && tok.is_ident()
+                && matches!(tok.text, "val" | "var")
+            {
+                if let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident()) {
+                    shadowed_locals.push((name_tok.clean_ident().to_owned(), brace_depth));
+                } else if tokens.get(i + 1).map(|t| t.text) == Some("(")
+                    && let Some(close_p) = crate::parser::matching_delimiter(&tokens, i + 1, "(", ")")
+                {
+                    for t in &tokens[i + 2..close_p] {
+                        if t.is_ident() && !matches!(t.text, "val" | "var") {
+                            shadowed_locals.push((t.clean_ident().to_owned(), brace_depth));
+                        }
+                    }
+                }
+            } else if lang == SourceLang::Java
+                && tok.is_ident()
+                && !matches!(
+                    tok.text,
+                    "return" | "throw" | "new" | "else" | "case" | "package" | "import" | "this"
+                )
+                && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+                && tokens.get(i + 2).is_some_and(|t| matches!(t.text, "=" | ";"))
+                && (i == 0
+                    || matches!(tokens[i - 1].text, ";" | "{" | "}" | "final")
+                    || text[tokens[i - 1].end..tok.start].contains('\n'))
+            {
+                shadowed_locals.push((name_tok.clean_ident().to_owned(), brace_depth));
+            }
+        }
+
         if !tok.is_ident() || tok.clean_ident() != field_name || paren_depth != 0 {
             continue;
         }
 
         let current_owner = type_stack.last().map(|(n, _)| n.as_str()).unwrap_or("");
         let owner_matches = owner_name.is_empty() || current_owner == owner_name;
+        let is_shadowed = shadowed_locals.iter().any(|(n, _)| n == field_name);
 
         let (assign_start_tok, eq_idx, is_decl_init) = if tokens.get(i + 1).map(|t| t.text) == Some("=") {
             if i >= 2 && tokens[i - 1].text == "." && tokens[i - 2].text == "this" {
@@ -1807,12 +1878,12 @@ fn find_actor_ref_targets_in_file(
                 || matches!(tokens[i - 1].text, ";" | "{" | "}")
                 || text[tokens[i - 1].end..tok.start].contains('\n')
             {
-                if !owner_matches {
+                if !owner_matches || is_shadowed {
                     continue;
                 }
                 (i, i + 1, false)
             } else if matches!(tokens[i - 1].text, "val" | "var" | "ActorRef" | "ActorSelection") {
-                if !owner_matches {
+                if !owner_matches || brace_depth != owner_depth {
                     continue;
                 }
                 (i, i + 1, true)
@@ -1823,7 +1894,7 @@ fn find_actor_ref_targets_in_file(
             && matches!(tokens[i - 1].text, "val" | "var")
             && tokens.get(i + 1).map(|t| t.text) == Some(":")
         {
-            if !owner_matches {
+            if !owner_matches || brace_depth != owner_depth {
                 continue;
             }
             let mut k = i + 2;
@@ -1901,6 +1972,26 @@ fn find_actor_ref_targets_in_file(
     }
 
     (actor_names, assign_sites)
+}
+
+fn extract_lambda_param_names(tokens: &[crate::parser::Token<'_>], start_idx: usize) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut k = start_idx;
+    let limit = (start_idx + 24).min(tokens.len());
+    while k + 1 < limit {
+        let t = tokens[k];
+        if (t.text == "-" || t.text == "=") && tokens[k + 1].text == ">" {
+            return names;
+        }
+        if matches!(t.text, ";" | "{" | "}" | "(" | ")" | "val" | "var" | "return") {
+            return Vec::new();
+        }
+        if t.is_ident() && !tokens.get(k.wrapping_sub(1)).is_some_and(|p| p.text == ":") {
+            names.push(t.clean_ident().to_owned());
+        }
+        k += 1;
+    }
+    Vec::new()
 }
 
 fn is_other_actor_ref_decl_line(trimmed: &str, field_name: &str) -> bool {

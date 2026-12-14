@@ -871,7 +871,7 @@ struct TypeScope {
     brace_depth: usize,
 }
 
-fn matching_delimiter(tokens: &[Token<'_>], open_idx: usize, open: &str, close: &str) -> Option<usize> {
+pub(crate) fn matching_delimiter(tokens: &[Token<'_>], open_idx: usize, open: &str, close: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
         if tok.text == open {
@@ -2200,7 +2200,7 @@ fn find_expr_body_end(text: &str, tokens: &[Token<'_>], start_idx: usize) -> Opt
     (start_idx < tokens.len()).then(|| tokens.len() - 1)
 }
 
-fn extract_param_names(param_tokens: &[Token<'_>], lang: SourceLang) -> Vec<String> {
+pub(crate) fn extract_param_names(param_tokens: &[Token<'_>], lang: SourceLang) -> Vec<String> {
     let mut out = Vec::new();
     for param in split_top_level_args(param_tokens) {
         // Strip default value `= ...` first.

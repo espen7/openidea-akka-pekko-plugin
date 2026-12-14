@@ -2561,3 +2561,97 @@ class BothAssignedSecond {
     assert_eq!(host.invocation().editor().unwrap().selections().unwrap()[0].start.line, 23);
     assert_eq!(host.pick_at_calls().len(), picks_before);
 }
+
+#[test]
+fn actor_ref_gutter_ignores_shadowing_local_var_and_keeps_explicit_this() {
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let path = "/proj/src/main/kotlin/ShadowedWorker.kt";
+    let src = r#"package com.acme
+import org.apache.pekko.actor.ActorRef
+
+class ShadowedOnlyWorker {
+    lateinit var ref: ActorRef
+
+    fun shadowLocal(first: ActorRef, second: ActorRef) {
+        var ref = first
+        ref = second
+    }
+
+    fun shadowParam(ref: ActorRef, other: ActorRef) {
+        ref = other
+    }
+}
+
+class ShadowedPlusThisWorker {
+    lateinit var ref: ActorRef
+
+    fun shadowThenThis(first: ActorRef, second: ActorRef) {
+        var ref = first
+        ref = second
+        this.ref = first
+    }
+}
+
+class ShadowedInOneMethodRealInAnother {
+    lateinit var ref: ActorRef
+
+    fun localOnly(first: ActorRef, second: ActorRef) {
+        var ref = first
+        ref = second
+    }
+
+    fun realInit(real: ActorRef) {
+        ref = real
+    }
+}
+"#;
+    host.add_file(path, src);
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: src.into(),
+    });
+    let ref_markers: Vec<_> = markers
+        .iter()
+        .filter(|m| m.command == openidea_akka_pekko_plugin::navigation::CMD_SHOW_ACTOR_REF_USAGES)
+        .collect();
+    assert_eq!(ref_markers.len(), 3);
+
+    // 1. Local `var ref = first; ref = second` and parameter `ref: ActorRef` must NOT match.
+    host.open_editor(path, "kotlin", src, &[]);
+    plugin
+        .run_command(
+            &ref_markers[0].command,
+            &host.invocation(),
+            ref_markers[0].argument.as_deref(),
+        )
+        .unwrap();
+    assert!(host.invocation().editor().unwrap().selections().unwrap().is_empty());
+
+    // 2. Explicit `this.ref = first` still resolves even when local `var ref` shadows `ref`.
+    host.open_editor(path, "kotlin", src, &[]);
+    plugin
+        .run_command(
+            &ref_markers[1].command,
+            &host.invocation(),
+            ref_markers[1].argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().selections().unwrap()[0].start.line, 22);
+
+    // 3. Shadowing local `var ref` in `localOnly` pops at `}`, so `ref = real` in `realInit` still resolves.
+    host.open_editor(path, "kotlin", src, &[]);
+    plugin
+        .run_command(
+            &ref_markers[2].command,
+            &host.invocation(),
+            ref_markers[2].argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().selections().unwrap()[0].start.line, 35);
+}
