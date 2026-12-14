@@ -49,6 +49,7 @@ pub const CMD_SHOW_HOCON_USAGES: &str = "show-hocon-usages";
 pub const CMD_SHOW_BEHAVIOR_TRANSITIONS: &str = "show-behavior-transitions";
 pub const CMD_SHOW_MESSAGE_SENDERS: &str = "show-message-senders";
 pub const CMD_SHOW_MESSAGE_HANDLERS: &str = "show-message-handlers";
+pub const CMD_SHOW_ACTOR_REF_USAGES: &str = "show-actor-ref-usages";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnSite {
@@ -206,34 +207,57 @@ pub fn compute_gutter_actions(
         }
     }
 
+    for aref in &parsed.actor_refs {
+        if !actions.iter().any(|a| a.line == aref.line) {
+            actions.push(GutterAction {
+                line: aref.line,
+                icon: Some("icons/actor.svg".to_owned()),
+                tooltip: format!("ActorRef `{}` — Click to jump to Actor or assignment", aref.name),
+                command: CMD_SHOW_ACTOR_REF_USAGES.to_owned(),
+                argument: Some(format!(
+                    "{}|{}|{}|{}",
+                    doc.path, aref.line, aref.owner_name, aref.name
+                )),
+            });
+        }
+    }
+
     actions
 }
 
 fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
     let parsed = parse_hocon(&doc.text);
     let mut actions = Vec::new();
+    let mut seen_keys: HashSet<(&str, String)> = HashSet::new();
 
-    for entry in &parsed.entries {
-        if entry.looks_like_dispatcher {
+    // Prefer object block declarations over preceding `${...}` substitution lines for the same key.
+    let ordered = parsed
+        .entries
+        .iter()
+        .filter(|e| e.is_object)
+        .chain(parsed.entries.iter().filter(|e| !e.is_object));
+
+    for entry in ordered {
+        if entry.looks_like_dispatcher && seen_keys.insert(("dispatcher", entry.full_key.clone())) {
             actions.push(GutterAction {
                 line: entry.key_range.start.line,
                 icon: Some("icons/hocon_ref.svg".to_owned()),
                 tooltip: format!("Dispatcher `{}` — Click to find code usages", entry.leaf_key),
                 command: CMD_SHOW_HOCON_USAGES.to_owned(),
                 argument: Some(format!(
-                    "{}|{}|dispatcher|{}",
-                    doc.path, entry.key_range.start.line, entry.leaf_key
+                    "{}|{}|dispatcher|{}|{}",
+                    doc.path, entry.key_range.start.line, entry.leaf_key, entry.full_key
                 )),
             });
-        } else if entry.looks_like_mailbox {
+        } else if entry.looks_like_mailbox && seen_keys.insert(("mailbox", entry.full_key.clone())) {
             actions.push(GutterAction {
                 line: entry.key_range.start.line,
                 icon: Some("icons/hocon_ref.svg".to_owned()),
                 tooltip: format!("Mailbox `{}` — Click to find code usages", entry.leaf_key),
                 command: CMD_SHOW_HOCON_USAGES.to_owned(),
                 argument: Some(format!(
-                    "{}|{}|mailbox|{}",
-                    doc.path, entry.key_range.start.line, entry.leaf_key
+                    "{}|{}|mailbox|{}|{}",
+                    doc.path, entry.key_range.start.line, entry.leaf_key, entry.full_key
                 )),
             });
         }
@@ -500,34 +524,55 @@ pub fn run_show_spawn_sites(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
 }
 
 pub fn run_show_hocon_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    let Some((source_path, anchor_line, kind, needle)) = arg.and_then(parse_gutter_arg) else {
-        return Err("missing HOCON target".into());
-    };
+    let raw = arg.ok_or("missing HOCON target")?;
+    let mut parts = raw.splitn(5, '|');
+    let source_path = parts.next().ok_or("missing HOCON target")?.to_owned();
+    let anchor_line = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or("missing HOCON target")?;
+    let kind = parts.next().ok_or("missing HOCON target")?.to_owned();
+    let needle = parts.next().ok_or("missing HOCON target")?.to_owned();
+    let full_key = parts.next().map(str::to_owned).filter(|s| !s.is_empty());
+
     let project = ctx
         .project()
         .or_else(|| project_of(&source_path))
         .ok_or("no project is open for this file")?;
 
+    let is_conf_key = matches!(kind.as_str(), "dispatcher" | "mailbox");
+    let mut include = vec![
+        "**/*.java".into(),
+        "**/*.kt".into(),
+        "**/*.kts".into(),
+        "**/*.scala".into(),
+    ];
+    if is_conf_key {
+        include.push("**/*.conf".into());
+    }
     let query = TextQuery {
         pattern: needle.clone(),
         regex: false,
         case_sensitive: true,
         whole_word: kind == "class",
-        include: vec![
-            "**/*.java".into(),
-            "**/*.kt".into(),
-            "**/*.kts".into(),
-            "**/*.scala".into(),
-        ],
+        include,
         exclude: vec![],
     };
     let search = project.search_text(&query, 200)?;
     let mut sites: Vec<SpawnSite> = Vec::new();
     let mut discovered_consts: Vec<String> = Vec::new();
     let mut matched_files: Vec<String> = Vec::new();
+    let leaf_suffix = format!(".{needle}");
 
     for m in search.matches {
-        if !matched_files.contains(&m.location.path) {
+        if m.location.path.ends_with(".conf") {
+            if m.location.path == source_path && m.location.range.start.line == anchor_line {
+                continue;
+            }
+            if !is_hocon_usage_line(&m.line, &needle, full_key.as_deref()) {
+                continue;
+            }
+        } else if !matched_files.contains(&m.location.path) {
             matched_files.push(m.location.path.clone());
         }
         sites.push(SpawnSite {
@@ -539,7 +584,7 @@ pub fn run_show_hocon_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Opti
 
     // If a dispatcher/mailbox string is bound to a constant (`const val DISP = "..."`),
     // also search for code sites referencing that constant identifier.
-    if matches!(kind.as_str(), "dispatcher" | "mailbox") {
+    if is_conf_key {
         for path in &matched_files {
             let Ok(text) = project.read_file(path) else {
                 continue;
@@ -549,7 +594,10 @@ pub fn run_show_hocon_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Opti
             };
             let parsed = parse_source(&text, lang);
             for sc in parsed.string_constants {
-                if sc.value == needle && !discovered_consts.contains(&sc.name) {
+                let matches_key = sc.value == needle
+                    || full_key.as_deref().is_some_and(|fk| sc.value == fk)
+                    || sc.value.ends_with(&leaf_suffix);
+                if matches_key && !discovered_consts.contains(&sc.name) {
                     discovered_consts.push(sc.name);
                 }
             }
@@ -596,6 +644,109 @@ pub fn run_show_hocon_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Opti
     )
 }
 
+pub fn run_show_actor_ref_usages(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let Some((source_path, anchor_line, owner_name, field_name)) = arg.and_then(parse_gutter_arg) else {
+        return Err("missing ActorRef target".into());
+    };
+    let project = ctx
+        .project()
+        .or_else(|| project_of(&source_path))
+        .ok_or("no project is open for this file")?;
+
+    let mut sites: Vec<SpawnSite> = Vec::new();
+    let mut assignment_sites: Vec<SpawnSite> = Vec::new();
+
+    if let Some(src_text) = read_source_bounded(&project, &source_path)
+        && let Some(lang) = SourceLang::from_path(&source_path)
+    {
+        let (actor_names, local_assigns) =
+            find_actor_ref_targets_in_file(&src_text, lang, &field_name, anchor_line);
+        for actor_name in actor_names {
+            for loc in find_type_definitions(&project, &actor_name, true) {
+                if !sites
+                    .iter()
+                    .any(|s| s.path == loc.path && s.range.start.line == loc.range.start.line)
+                {
+                    sites.push(SpawnSite {
+                        path: loc.path,
+                        range: loc.range,
+                        preview: format!("[Actor] {actor_name}"),
+                    });
+                }
+            }
+        }
+        for (range, preview) in local_assigns {
+            assignment_sites.push(SpawnSite {
+                path: source_path.clone(),
+                range,
+                preview,
+            });
+        }
+    }
+
+    for site in assignment_sites {
+        if !sites
+            .iter()
+            .any(|s| s.path == site.path && s.range.start.line == site.range.start.line)
+        {
+            sites.push(site);
+        }
+    }
+
+    // Fallback: if neither Actor class nor same-file assignment was found, look for
+    // cross-file assignments (`field_name = ...`) for this owner.
+    if sites.is_empty() {
+        let query = TextQuery {
+            pattern: field_name.clone(),
+            regex: false,
+            case_sensitive: true,
+            whole_word: true,
+            include: vec![
+                "**/*.java".into(),
+                "**/*.kt".into(),
+                "**/*.kts".into(),
+                "**/*.scala".into(),
+            ],
+            exclude: vec![],
+        };
+        if let Ok(search) = project.search_text(&query, 100) {
+            for m in search.matches {
+                if m.location.path == source_path && m.location.range.start.line == anchor_line {
+                    continue;
+                }
+                let trimmed = m.line.trim();
+                if is_other_actor_ref_decl_line(trimmed, &field_name) {
+                    continue;
+                }
+                let is_assign = trimmed.contains(&format!("{field_name} ="))
+                    || trimmed.contains(&format!("{field_name}="));
+                if is_assign
+                    && !trimmed.contains(&format!("{field_name} =="))
+                    && matches_owner_usage(trimmed, &owner_name, &field_name)
+                    && !sites
+                        .iter()
+                        .any(|s| s.path == m.location.path && s.range.start.line == m.location.range.start.line)
+                {
+                    sites.push(SpawnSite {
+                        path: m.location.path,
+                        range: m.location.range,
+                        preview: trimmed.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    open_or_pick_sites(
+        &project,
+        &source_path,
+        anchor_line,
+        &format!("ActorRef `{field_name}`"),
+        &format!("No assignment or Actor class found for `{field_name}`"),
+        &sites,
+    )
+}
+
 pub fn run_show_behavior_transitions(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     let raw = arg.ok_or("missing behavior transition target")?;
     let mut parts = raw.splitn(5, '|');
@@ -617,14 +768,31 @@ pub fn run_show_behavior_transitions(ctx: &Invocation, arg: Option<&str>) -> Res
 
     let mut sites = Vec::new();
     if mode == "to-state" {
-        for st in &parsed.state_handlers {
-            if st.name == state_name {
-                let preview = lines.get(st.name_range.start.line as usize).map_or("", |l| l.trim()).to_owned();
+        let preferred_actor = (!actor_name.is_empty()).then_some(actor_name);
+        for pass in [0u8, 1u8] {
+            for st in &parsed.state_handlers {
+                if st.name != state_name {
+                    continue;
+                }
+                let st_actor = parsed
+                    .actors
+                    .get(st.actor_index)
+                    .map_or("", |a| a.name.as_str());
+                if pass == 0 && preferred_actor.is_some_and(|name| st_actor != name) {
+                    continue;
+                }
+                let preview = lines
+                    .get(st.name_range.start.line as usize)
+                    .map_or("", |l| l.trim())
+                    .to_owned();
                 sites.push(SpawnSite {
                     path: source_path.clone(),
                     range: st.name_range,
                     preview,
                 });
+            }
+            if !sites.is_empty() {
+                break;
             }
         }
         if sites.is_empty() {
@@ -1425,4 +1593,170 @@ fn contains_pos(r: Range, p: Position) -> bool {
 
 fn pos_lt(a: Position, b: Position) -> bool {
     a.line < b.line || (a.line == b.line && a.character < b.character)
+}
+
+fn is_hocon_usage_line(line: &str, needle: &str, full_key: Option<&str>) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        return false;
+    }
+    let Some((lhs, rhs)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) else {
+        return false;
+    };
+    let lhs_key = lhs.trim().trim_matches('"');
+    if lhs_key == needle || full_key.is_some_and(|fk| lhs_key == fk) {
+        return false;
+    }
+    let rhs_clean = rhs.trim().trim_matches('"');
+    let is_ref_attr = matches!(lhs_key, "dispatcher" | "mailbox" | "delegate")
+        && (rhs_clean == needle || full_key.is_some_and(|fk| rhs_clean == fk));
+    let is_subst = rhs.contains("${")
+        && (rhs.contains(needle) || full_key.is_some_and(|fk| rhs.contains(fk)));
+    is_ref_attr || is_subst
+}
+
+fn find_actor_ref_targets_in_file(
+    text: &str,
+    lang: SourceLang,
+    field_name: &str,
+    decl_line: u32,
+) -> (Vec<String>, Vec<(Range, String)>) {
+    let parsed = parse_source(text, lang);
+    let tokens = crate::parser::tokenize(text, lang);
+    let mut positions = crate::parser::Positions::new(text);
+    let lines: Vec<&str> = text.lines().collect();
+
+    let mut actor_names = Vec::new();
+    let mut assign_sites = Vec::new();
+
+    for i in 0..tokens.len() {
+        let tok = tokens[i];
+        if !tok.is_ident() || tok.clean_ident() != field_name {
+            continue;
+        }
+
+        let (assign_start_tok, eq_idx, is_decl_init) = if tokens.get(i + 1).map(|t| t.text) == Some("=") {
+            if i >= 2 && tokens[i - 1].text == "." && tokens[i - 2].text == "this" {
+                (i - 2, i + 1, false)
+            } else if i == 0
+                || matches!(tokens[i - 1].text, ";" | "{" | "}")
+                || text[tokens[i - 1].end..tok.start].contains('\n')
+            {
+                (i, i + 1, false)
+            } else if matches!(tokens[i - 1].text, "val" | "var" | "ActorRef" | "ActorSelection") {
+                (i, i + 1, true)
+            } else {
+                continue;
+            }
+        } else if i > 0
+            && matches!(tokens[i - 1].text, "val" | "var")
+            && tokens.get(i + 1).map(|t| t.text) == Some(":")
+        {
+            let mut k = i + 2;
+            while k < tokens.len()
+                && !matches!(tokens[k].text, "=" | ";" | "{" | "}")
+                && !text[tokens[k - 1].end..tokens[k].start].contains('\n')
+            {
+                k += 1;
+            }
+            if tokens.get(k).map(|t| t.text) == Some("=") {
+                (i, k, true)
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        let mut rhs_end = eq_idx + 1;
+        let mut p_depth = 0usize;
+        let mut b_depth = 0usize;
+        while rhs_end < tokens.len() {
+            let t = tokens[rhs_end];
+            match t.text {
+                "(" | "[" => p_depth += 1,
+                ")" | "]" => p_depth = p_depth.saturating_sub(1),
+                "{" => b_depth += 1,
+                "}" if b_depth > 0 => b_depth -= 1,
+                ";" | "}" if p_depth == 0 && b_depth == 0 => break,
+                _ => {}
+            }
+            if p_depth == 0 && b_depth == 0 && rhs_end > eq_idx + 1 {
+                let gap = &text[tokens[rhs_end - 1].end..t.start];
+                if gap.contains('\n')
+                    && !matches!(tokens[rhs_end - 1].text, "." | "=" | "(" | "," | "+")
+                    && !matches!(t.text, ".")
+                {
+                    break;
+                }
+            }
+            rhs_end += 1;
+        }
+
+        let rhs_end_byte = tokens[rhs_end.saturating_sub(1)].end;
+        let stmt_start_line = positions.of(tokens[assign_start_tok].start).line;
+        let rhs_end_line = positions.of(rhs_end_byte).line;
+
+        for s in &parsed.spawn_calls {
+            if let Some(name) = s.actor_class_name.as_deref()
+                && s.call_range.start.line >= stmt_start_line
+                && s.call_range.start.line <= rhs_end_line
+                && !actor_names.iter().any(|a| a == name)
+            {
+                actor_names.push(name.to_owned());
+            }
+        }
+        for p in &parsed.props_calls {
+            if let Some(name) = p.actor_class_name.as_deref()
+                && p.call_range.start.line >= stmt_start_line
+                && p.call_range.start.line <= rhs_end_line
+                && !actor_names.iter().any(|a| a == name)
+            {
+                actor_names.push(name.to_owned());
+            }
+        }
+
+        let assign_range = positions.range(tokens[assign_start_tok].start, tok.end);
+        if !is_decl_init && assign_range.start.line != decl_line {
+            let preview = lines
+                .get(assign_range.start.line as usize)
+                .map_or("", |l| l.trim())
+                .to_owned();
+            assign_sites.push((assign_range, preview));
+        }
+    }
+
+    (actor_names, assign_sites)
+}
+
+fn is_other_actor_ref_decl_line(trimmed: &str, field_name: &str) -> bool {
+    trimmed.contains(&format!("{field_name}: ActorRef"))
+        || trimmed.contains(&format!("{field_name} : ActorRef"))
+        || trimmed.contains(&format!("{field_name}: ActorSelection"))
+        || trimmed.contains(&format!("ActorRef {field_name}"))
+        || trimmed.contains(&format!("ActorSelection {field_name}"))
+}
+
+fn matches_owner_usage(trimmed: &str, owner_name: &str, field_name: &str) -> bool {
+    if owner_name.is_empty() {
+        return true;
+    }
+    let owner_lower = owner_name.to_ascii_lowercase();
+    let needle = format!(".{field_name}");
+    if let Some(pos) = trimmed.find(&needle) {
+        let before = trimmed[..pos].trim_end();
+        let recv: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if !recv.is_empty() {
+            let recv_lower = recv.to_ascii_lowercase();
+            return recv == "this" || recv_lower.contains(&owner_lower);
+        }
+    }
+    true
 }

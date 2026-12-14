@@ -621,6 +621,15 @@ pub struct RouterDecl {
     pub line: u32,
 }
 
+/// Class/object field or property declaring an `ActorRef` / `ActorSelection`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorRefDecl {
+    pub owner_name: String,
+    pub name: String,
+    pub name_range: Range,
+    pub line: u32,
+}
+
 /// Complete structural parse result for one file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedFile {
@@ -645,6 +654,7 @@ pub struct ParsedFile {
     pub message_handlers: Vec<MessageHandler>,
     pub event_bus_ops: Vec<EventBusOp>,
     pub routers: Vec<RouterDecl>,
+    pub actor_refs: Vec<ActorRefDecl>,
 }
 
 /// Lightweight parse extracting only declared types (no Akka/Pekko/string/HOCON scanners).
@@ -736,6 +746,7 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         &string_constants,
         &mut positions,
     );
+    let actor_refs = scan_actor_ref_decls(text, &tokens, lang, &frameworks, &mut positions);
 
     ParsedFile {
         package,
@@ -759,6 +770,7 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
         message_handlers,
         event_bus_ops,
         routers,
+        actor_refs,
     }
 }
 
@@ -3114,12 +3126,22 @@ fn scan_state_handlers_and_transitions(
                             && tok.text == "Receive"
                             && !body.get(i.wrapping_sub(1)).is_some_and(|p| p.text == "new")
                             && let Some(name_tok) = body.get(i + 1).filter(|t| t.is_ident())
-                            && body.get(i + 2).map(|t| t.text) == Some("(")
-                            && let Some(close_p) = matching_delimiter(body, i + 2, "(", ")")
-                            && body.get(close_p + 1).map(|t| t.text) == Some("{")
-                            && let Some(close_b) = matching_delimiter(body, close_p + 1, "{", "}")
                         {
-                            Some((name_tok, close_p + 1, close_b))
+                            let after_name = body.get(i + 2).map(|t| t.text);
+                            if after_name == Some("(")
+                                && let Some(close_p) = matching_delimiter(body, i + 2, "(", ")")
+                                && body.get(close_p + 1).map(|t| t.text) == Some("{")
+                                && let Some(close_b) = matching_delimiter(body, close_p + 1, "{", "}")
+                            {
+                                Some((name_tok, close_p + 1, close_b))
+                            } else if after_name == Some("=") {
+                                find_expr_body_end(text, body, i + 3)
+                                    .map(|end| (name_tok, i + 3, end))
+                            } else if after_name == Some(";") {
+                                Some((name_tok, i + 1, i + 1))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -3157,14 +3179,20 @@ fn scan_state_handlers_and_transitions(
                                 None
                             }
                         } else if tok.is_ident()
-                            && tok.text == "val"
+                            && matches!(tok.text, "val" | "var")
                             && let Some(name_tok) = body.get(i + 1).filter(|t| t.is_ident())
                         {
                             let mut cur = i + 2;
                             let mut is_receive_type = false;
                             if body.get(cur).map(|t| t.text) == Some(":") {
                                 cur += 1;
-                                while cur < body.len() && !matches!(body[cur].text, "=" | "\n" | "}") {
+                                while cur < body.len() && !matches!(body[cur].text, "=" | ";" | "}") {
+                                    if cur > i + 3
+                                        && text[body[cur - 1].end..body[cur].start].contains('\n')
+                                        && !matches!(body[cur - 1].text, ":" | "." | "<" | ",")
+                                    {
+                                        break;
+                                    }
                                     if body[cur].is_ident() && body[cur].text == "Receive" {
                                         is_receive_type = true;
                                     }
@@ -3182,6 +3210,8 @@ fn scan_state_handlers_and_transitions(
                                 } else {
                                     None
                                 }
+                            } else if is_receive_type {
+                                Some((name_tok, i + 1, i + 1))
                             } else {
                                 None
                             }
@@ -3191,7 +3221,7 @@ fn scan_state_handlers_and_transitions(
                     }
                     SourceLang::Scala => {
                         if tok.is_ident()
-                            && matches!(tok.text, "def" | "val")
+                            && matches!(tok.text, "def" | "val" | "var")
                             && let Some(name_tok) = body.get(i + 1).filter(|t| t.is_ident())
                         {
                             let mut cur = i + 2;
@@ -3203,7 +3233,13 @@ fn scan_state_handlers_and_transitions(
                             let mut is_receive_type = false;
                             if body.get(cur).map(|t| t.text) == Some(":") {
                                 cur += 1;
-                                while cur < body.len() && !matches!(body[cur].text, "=" | "{") {
+                                while cur < body.len() && !matches!(body[cur].text, "=" | "{" | "}") {
+                                    if cur > i + 3
+                                        && text[body[cur - 1].end..body[cur].start].contains('\n')
+                                        && !matches!(body[cur - 1].text, ":" | "." | "[" | ",")
+                                    {
+                                        break;
+                                    }
                                     if body[cur].is_ident()
                                         && matches!(body[cur].text, "Receive" | "PartialFunction")
                                     {
@@ -3214,15 +3250,19 @@ fn scan_state_handlers_and_transitions(
                             }
                             if body.get(cur).map(|t| t.text) == Some("=") {
                                 cur += 1;
-                            }
-                            if is_receive_type {
-                                if body.get(cur).map(|t| t.text) == Some("{")
-                                    && let Some(close_b) = matching_delimiter(body, cur, "{", "}")
-                                {
-                                    Some((name_tok, cur, close_b))
+                                if is_receive_type {
+                                    if body.get(cur).map(|t| t.text) == Some("{")
+                                        && let Some(close_b) = matching_delimiter(body, cur, "{", "}")
+                                    {
+                                        Some((name_tok, cur, close_b))
+                                    } else {
+                                        find_expr_body_end(text, body, cur).map(|end| (name_tok, cur, end))
+                                    }
                                 } else {
-                                    find_expr_body_end(text, body, cur).map(|end| (name_tok, cur, end))
+                                    None
                                 }
+                            } else if is_receive_type {
+                                Some((name_tok, i + 1, i + 1))
                             } else {
                                 None
                             }
@@ -4438,6 +4478,187 @@ fn extract_constructed_type(
 
 fn is_upper_type_name(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_uppercase())
+}
+
+fn scan_actor_ref_decls(
+    text: &str,
+    tokens: &[Token<'_>],
+    lang: SourceLang,
+    frameworks: &DetectedFrameworks,
+    positions: &mut Positions<'_>,
+) -> Vec<ActorRefDecl> {
+    if frameworks.is_empty() || !(text.contains("ActorRef") || text.contains("ActorSelection")) {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut type_stack: Vec<TypeScope> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut pending_scope: Option<(usize, String, bool)> = None;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let tok = tokens[i];
+        match tok.text {
+            "(" => {
+                paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            ")" => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            "{" => {
+                brace_depth += 1;
+                if let Some((open_idx, scope_name, is_obj)) = pending_scope.as_ref()
+                    && *open_idx == i
+                {
+                    type_stack.push(TypeScope {
+                        name: scope_name.clone(),
+                        is_object: *is_obj,
+                        brace_depth,
+                    });
+                    pending_scope = None;
+                }
+                i += 1;
+                continue;
+            }
+            "}" => {
+                brace_depth = brace_depth.saturating_sub(1);
+                while type_stack.last().is_some_and(|s| s.brace_depth > brace_depth) {
+                    type_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        // Track entering class/object/interface/trait bodies at paren_depth == 0.
+        if paren_depth == 0
+            && tok.is_ident()
+            && matches!(tok.text, "class" | "object" | "interface" | "trait")
+            && !tokens.get(i.wrapping_sub(1)).is_some_and(|p| matches!(p.text, "." | ":"))
+        {
+            let is_companion = lang == SourceLang::Kotlin
+                && tok.text == "object"
+                && tokens.get(i.wrapping_sub(1)).is_some_and(|p| p.is_ident() && p.text == "companion");
+            let scope_name = if is_companion {
+                type_stack.last().map(|s| s.name.clone()).unwrap_or_default()
+            } else if let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident()) {
+                name_tok.clean_ident().to_owned()
+            } else {
+                String::new()
+            };
+            if !scope_name.is_empty() {
+                let mut scan = if is_companion { i + 1 } else { i + 2 };
+                let mut p_bal = 0usize;
+                while scan < tokens.len() {
+                    let t = tokens[scan];
+                    if p_bal == 0
+                        && t.text == "<"
+                        && let Some(end) = matching_angle_bounded(tokens, scan, 128)
+                    {
+                        scan = end + 1;
+                        continue;
+                    }
+                    match t.text {
+                        "(" | "[" => p_bal += 1,
+                        ")" | "]" => p_bal = p_bal.saturating_sub(1),
+                        "{" if p_bal == 0 => {
+                            pending_scope = Some((scan, scope_name, tok.text == "object"));
+                            break;
+                        }
+                        ";" | "}" if p_bal == 0 => break,
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Only match direct class/object/trait body declarations (not inside methods, lambdas, or params).
+        if paren_depth == 0
+            && let Some(owner) = type_stack.last()
+            && owner.brace_depth == brace_depth
+        {
+            match lang {
+                SourceLang::Kotlin | SourceLang::Scala => {
+                    if tok.is_ident()
+                        && matches!(tok.text, "val" | "var")
+                        && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+                        && tokens.get(i + 2).map(|t| t.text) == Some(":")
+                    {
+                        let mut cur = i + 3;
+                        while cur + 1 < tokens.len()
+                            && tokens[cur].is_ident()
+                            && tokens[cur + 1].text == "."
+                        {
+                            cur += 2;
+                        }
+                        if let Some(ty_tok) = tokens.get(cur).filter(|t| t.is_ident())
+                            && matches!(ty_tok.clean_ident(), "ActorRef" | "ActorSelection")
+                        {
+                            let mut after_ty = cur + 1;
+                            if lang == SourceLang::Kotlin
+                                && tokens.get(after_ty).map(|t| t.text) == Some("?")
+                            {
+                                after_ty += 1;
+                            }
+                            let same_line_bad = tokens.get(after_ty).is_some_and(|nt| {
+                                !text[tokens[after_ty - 1].end..nt.start].contains('\n')
+                                    && matches!(nt.text, "<" | ">" | "[" | "]" | "(" | "->" | "," | ".")
+                            });
+                            if !same_line_bad {
+                                let name_range = positions.range(name_tok.start, name_tok.end);
+                                let line = name_range.start.line;
+                                out.push(ActorRefDecl {
+                                    owner_name: owner.name.clone(),
+                                    name: name_tok.clean_ident().to_owned(),
+                                    name_range,
+                                    line,
+                                });
+                                i = after_ty;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                SourceLang::Java => {
+                    if tok.is_ident()
+                        && matches!(tok.clean_ident(), "ActorRef" | "ActorSelection")
+                        && !tokens
+                            .get(i.wrapping_sub(1))
+                            .is_some_and(|p| matches!(p.text, "<" | "," | "new" | "return" | "(" | ":"))
+                        && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+                        && tokens
+                            .get(i + 2)
+                            .is_some_and(|t| matches!(t.text, "=" | ";"))
+                    {
+                        let name_range = positions.range(name_tok.start, name_tok.end);
+                        let line = name_range.start.line;
+                        out.push(ActorRefDecl {
+                            owner_name: owner.name.clone(),
+                            name: name_tok.clean_ident().to_owned(),
+                            name_range,
+                            line,
+                        });
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    out
 }
 
 #[cfg(test)]

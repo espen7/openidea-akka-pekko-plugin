@@ -1,6 +1,6 @@
 id = "espen7.akka-pekko"
 name = "Akka & Pekko"
-version = "0.1.1"
+version = "0.1.2"
 icon = "icons/plugin.svg"
 description = "Classic Actor and HOCON support for Akka and Apache Pekko across Java, Kotlin, and Scala: Gutter navigation, factory/sharding spawn tracking, custom props() & become() navigation, cross-file message flow, Actor Overview tool window, and static inspections."
 authors = ["espen7"]
@@ -80,6 +80,11 @@ category = "Akka & Pekko"
 [[contributes.commands]]
 id = "show-message-handlers"
 title = "Akka & Pekko: Find Message Handlers"
+category = "Akka & Pekko"
+
+[[contributes.commands]]
+id = "show-actor-ref-usages"
+title = "Akka & Pekko: Find ActorRef Creation & Usages"
 category = "Akka & Pekko"
 
 [[contributes.commands]]

@@ -40,6 +40,7 @@ impl Plugin for AkkaPekkoPlugin {
             }
             navigation::CMD_SHOW_MESSAGE_SENDERS => navigation::run_show_message_senders(ctx, arg),
             navigation::CMD_SHOW_MESSAGE_HANDLERS => navigation::run_show_message_handlers(ctx, arg),
+            navigation::CMD_SHOW_ACTOR_REF_USAGES => navigation::run_show_actor_ref_usages(ctx, arg),
             overview::CMD_OPEN_ACTOR_OVERVIEW => overview::run_open_actor_overview(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }

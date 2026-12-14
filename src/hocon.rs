@@ -306,9 +306,36 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
         let next = tokens.get(i + 1).map(|t| t.text);
         let full_key = build_full_key(&path_stack, &raw_key);
 
-        if next == Some("{") {
-            let looks_like_dispatcher = raw_key.contains("dispatcher");
-            let looks_like_mailbox = raw_key.contains("mailbox");
+        if next == Some("{") || (matches!(next, Some("=") | Some(":") | Some("+=") | Some(":=")) && tokens.get(i + 2).is_some_and(|t| t.text == "{")) {
+            let step = if next == Some("{") { 2 } else { 3 };
+            if matches!(
+                raw_key.as_str(),
+                "fork-join-executor"
+                    | "thread-pool-executor"
+                    | "affinity-pool-executor"
+                    | "instrumented-executor"
+            ) && !path_stack.is_empty()
+            {
+                let parent_key = path_stack.join(".");
+                if let Some(parent) = parsed
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.is_object && e.full_key == parent_key)
+                {
+                    parent.looks_like_dispatcher = true;
+                }
+            }
+            let prev_disp = parsed
+                .entries
+                .iter()
+                .any(|e| e.full_key == full_key && e.looks_like_dispatcher);
+            let prev_mbox = parsed
+                .entries
+                .iter()
+                .any(|e| e.full_key == full_key && e.looks_like_mailbox);
+            let looks_like_dispatcher = prev_disp || raw_key.contains("dispatcher");
+            let looks_like_mailbox = prev_mbox || raw_key.contains("mailbox");
             parsed.entries.push(HoconEntry {
                 full_key: full_key.clone(),
                 leaf_key: raw_key.clone(),
@@ -320,30 +347,11 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 looks_like_mailbox,
             });
             path_stack.push(raw_key);
-            i += 2;
+            i += step;
             continue;
         }
 
         if matches!(next, Some("=") | Some(":") | Some("+=") | Some(":=")) {
-            let after_op = tokens.get(i + 2);
-            if after_op.is_some_and(|t| t.text == "{") {
-                let looks_like_dispatcher = raw_key.contains("dispatcher");
-                let looks_like_mailbox = raw_key.contains("mailbox");
-                parsed.entries.push(HoconEntry {
-                    full_key: full_key.clone(),
-                    leaf_key: raw_key.clone(),
-                    key_range,
-                    value_raw: None,
-                    value_range: None,
-                    is_object: true,
-                    looks_like_dispatcher,
-                    looks_like_mailbox,
-                });
-                path_stack.push(raw_key);
-                i += 3;
-                continue;
-            }
-
             // Collect scalar value tokens up to end of line / `,` / `}`.
             let val_start_idx = i + 2;
             let mut val_end_idx = val_start_idx;
@@ -361,13 +369,23 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
 
             let val_slice = &tokens[val_start_idx..val_end_idx];
             let (value_raw, value_range) = extract_scalar_value(text, val_slice, &mut positions);
+            let parent_full_key = path_stack.join(".");
 
             // Detect dispatcher section (`type = Dispatcher` / `executor = ...`).
             if matches!(raw_key.as_str(), "type" | "executor")
-                && value_raw
-                    .as_deref()
-                    .is_some_and(|v| v == "Dispatcher" || v == "PinnedDispatcher" || v.contains("executor"))
-                && let Some(parent) = parsed.entries.iter_mut().rev().find(|e| e.is_object)
+                && value_raw.as_deref().is_some_and(|v| {
+                    let lower = v.to_ascii_lowercase();
+                    v == "Dispatcher"
+                        || v == "PinnedDispatcher"
+                        || lower.contains("dispatcher")
+                        || lower.contains("executor")
+                })
+                && !parent_full_key.is_empty()
+                && let Some(parent) = parsed
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.is_object && e.full_key == parent_full_key)
             {
                 parent.looks_like_dispatcher = true;
             }
@@ -376,10 +394,22 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
             if matches!(
                 raw_key.as_str(),
                 "mailbox-type" | "mailbox-capacity" | "mailbox-push-timeout-time"
-            ) && let Some(parent) = parsed.entries.iter_mut().rev().find(|e| e.is_object)
+            ) && !parent_full_key.is_empty()
+                && let Some(parent) = parsed
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.is_object && e.full_key == parent_full_key)
             {
                 parent.looks_like_mailbox = true;
             }
+
+            let subst_disp = value_raw.as_deref().is_some_and(|v| {
+                v.starts_with("${") && v.to_ascii_lowercase().contains("dispatcher")
+            });
+            let subst_mbox = value_raw.as_deref().is_some_and(|v| {
+                v.starts_with("${") && v.to_ascii_lowercase().contains("mailbox")
+            });
 
             record_semantics(
                 &path_stack,
@@ -398,8 +428,8 @@ pub fn parse_hocon(text: &str) -> ParsedHocon {
                 value_raw,
                 value_range,
                 is_object: false,
-                looks_like_dispatcher: false,
-                looks_like_mailbox: false,
+                looks_like_dispatcher: subst_disp,
+                looks_like_mailbox: subst_mbox,
             });
 
             i = val_end_idx;

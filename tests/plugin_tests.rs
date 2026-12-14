@@ -2026,3 +2026,421 @@ public class CacheActor extends AbstractActor {
     let _ = plugin.diagnostics(&updated_doc);
     assert_eq!(plugin.parse_cache_count(), 2, "edited document must invalidate cache entry");
 }
+
+#[test]
+fn hocon_substitution_and_full_key_constant_dispatcher_gutter_navigation() {
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let shared_path = "/proj/fc-common/src/main/resources/shared.conf";
+    let home_path = "/proj/fc-home/src/main/resources/home.conf";
+    let disp_path = "/proj/fc-common/src/main/kotlin/top/sololab/fc/common/pekko/dispatcher.kt";
+    let actor_path = "/proj/fc-home/src/main/kotlin/top/sololab/fc/home/actor/BattleTaskConsumeActor.kt";
+
+    let shared_conf = r#"
+pekko {
+  actor {
+    scriptd-dispatcher {
+      type = Dispatcher
+      executor = "fork-join-executor"
+      fork-join-executor {
+        parallelism-min = 1
+        parallelism-max = 1
+      }
+      throughput = 1000
+    }
+
+    battle-task-consume {
+      type = PinnedDispatcher
+      executor = "thread-pool-executor"
+      thread-pool-executor {
+        fixed-pool-size = 1
+      }
+    }
+  }
+}
+"#;
+
+    let home_conf = r#"
+pekko {
+  actor {
+    h-shard = ${pekko.sensors.fork-join-dispatcher}
+    h-shard {
+      fork-join-executor {
+        parallelism-min = 2
+      }
+      throughput = 5
+    }
+  }
+}
+"#;
+
+    let disp_kt = r#"package top.sololab.fc.common.pekko
+const val BATTLE_TASK_CONSUME_DISPATCHER = "pekko.actor.battle-task-consume"
+"#;
+
+    let actor_kt = r#"package top.sololab.fc.home.actor
+import org.apache.pekko.actor.AbstractActor
+import org.apache.pekko.actor.Props
+import top.sololab.fc.common.pekko.BATTLE_TASK_CONSUME_DISPATCHER
+
+class BattleTaskConsumeActor : AbstractActor() {
+    companion object {
+        fun props(): Props = Props.create(BattleTaskConsumeActor::class.java) { BattleTaskConsumeActor() }
+            .withDispatcher(BATTLE_TASK_CONSUME_DISPATCHER)
+    }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+"#;
+
+    host.add_file(shared_path, shared_conf);
+    host.add_file(home_path, home_conf);
+    host.add_file(disp_path, disp_kt);
+    host.add_file(actor_path, actor_kt);
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    let shared_markers = plugin.gutter_actions(&FeatureDocument {
+        path: shared_path.into(),
+        language: "hocon".into(),
+        version: 1,
+        text: shared_conf.into(),
+    });
+    assert!(shared_markers
+        .iter()
+        .any(|m| m.tooltip.contains("Dispatcher `scriptd-dispatcher`")));
+    let battle_marker = shared_markers
+        .iter()
+        .find(|m| m.tooltip.contains("Dispatcher `battle-task-consume`"))
+        .expect("battle-task-consume gutter marker");
+
+    // `h-shard` defined via `${...}` + override block produces a single gutter marker on the block.
+    let home_markers = plugin.gutter_actions(&FeatureDocument {
+        path: home_path.into(),
+        language: "hocon".into(),
+        version: 1,
+        text: home_conf.into(),
+    });
+    let h_shard_markers: Vec<_> = home_markers
+        .iter()
+        .filter(|m| m.tooltip.contains("Dispatcher `h-shard`"))
+        .collect();
+    assert_eq!(h_shard_markers.len(), 1);
+    assert_eq!(h_shard_markers[0].line, 4);
+
+    // Clicking `battle-task-consume` resolves `pekko.actor.battle-task-consume` constant -> BattleTaskConsumeActor.kt.
+    host.on_search(move |query, _limit| {
+        if query.pattern == "battle-task-consume" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: disp_path.into(),
+                        range: Range::new(Position::new(1, 44), Position::new(1, 75)),
+                    },
+                    line: "const val BATTLE_TASK_CONSUME_DISPATCHER = \"pekko.actor.battle-task-consume\"".into(),
+                }],
+                limit_hit: false,
+            })
+        } else if query.pattern == "BATTLE_TASK_CONSUME_DISPATCHER" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: actor_path.into(),
+                        range: Range::new(Position::new(8, 28), Position::new(8, 58)),
+                    },
+                    line: "            .withDispatcher(BATTLE_TASK_CONSUME_DISPATCHER)".into(),
+                }],
+                limit_hit: false,
+            })
+        } else {
+            Ok(openidea_plugin::TextSearch::default())
+        }
+    });
+    host.answer_next_prompt(Some(&["1"]));
+
+    host.open_editor(shared_path, "hocon", shared_conf, &[]);
+    plugin
+        .run_command(
+            &battle_marker.command,
+            &host.invocation(),
+            battle_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), actor_path);
+}
+
+#[test]
+fn kotlin_var_receive_state_and_late_init_become_navigation() {
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let player_path = "/proj/src/main/kotlin/PlayerActor.kt";
+    let player_src = r#"package top.sololab.fc.home.actor.player
+import org.apache.pekko.actor.AbstractActor
+
+class PlayerActor : AbstractActor() {
+    private val behUp = PlayerBehUp()
+    private val behPending = PlayerBehPending()
+
+    var state: Receive = behUp.beh
+
+    fun enterPendingState() {
+        state = behPending.beh
+        context.become(state)
+    }
+
+    override fun createReceive(): Receive = state
+}
+"#;
+
+    let channel_path = "/proj/src/main/kotlin/ChannelActor.kt";
+    let channel_src = r#"package top.sololab.fc.gate.pekko.channel
+import org.apache.pekko.actor.AbstractActor
+
+class ChannelActor : AbstractActor() {
+    private var currentReceive: Receive
+    private var currentState: Int = 0
+
+    init {
+        currentReceive = receiveBuilder().build()
+    }
+
+    private fun chgState() {
+        context.become(currentReceive)
+    }
+
+    override fun createReceive(): Receive = currentReceive
+}
+"#;
+
+    host.add_file(player_path, player_src);
+    host.add_file(channel_path, channel_src);
+    host.open_editor(player_path, "kotlin", player_src, &[]);
+
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    // 1. `PlayerActor`: `context.become(state)` -> jumps to `var state: Receive = behUp.beh`.
+    let player_markers = plugin.gutter_actions(&FeatureDocument {
+        path: player_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: player_src.into(),
+    });
+    let become_state = player_markers
+        .iter()
+        .find(|m| m.tooltip.contains("Transition `become(state)`"))
+        .expect("become(state) gutter marker");
+    plugin
+        .run_command(
+            &become_state.command,
+            &host.invocation(),
+            become_state.argument.as_deref(),
+        )
+        .unwrap();
+    let editor = host.invocation().editor().unwrap();
+    assert_eq!(editor.path(), player_path);
+    assert_eq!(editor.selections().unwrap()[0].start.line, 7);
+
+    // Go to definition on `state` inside `context.become(state)`.
+    let state_col = player_src.lines().nth(11).unwrap().find("state)").unwrap() as u32;
+    let defs = plugin.definition(
+        &Document {
+            path: player_path.into(),
+            language: "kotlin".into(),
+            version: 1,
+            text: player_src.into(),
+        },
+        Position::new(11, state_col + 1),
+    );
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].range.start.line, 7);
+
+    // 2. `ChannelActor`: `private var currentReceive: Receive` without `= ...` does not leak to next property.
+    host.open_editor(channel_path, "kotlin", channel_src, &[]);
+    let channel_markers = plugin.gutter_actions(&FeatureDocument {
+        path: channel_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: channel_src.into(),
+    });
+    let become_cur = channel_markers
+        .iter()
+        .find(|m| m.tooltip.contains("Transition `become(currentReceive)`"))
+        .expect("become(currentReceive) gutter marker");
+    plugin
+        .run_command(
+            &become_cur.command,
+            &host.invocation(),
+            become_cur.argument.as_deref(),
+        )
+        .unwrap();
+    let ch_editor = host.invocation().editor().unwrap();
+    assert_eq!(ch_editor.path(), channel_path);
+    assert_eq!(ch_editor.selections().unwrap()[0].start.line, 4);
+}
+
+#[test]
+fn actor_ref_declarations_get_actor_gutter_and_navigate_to_usages() {
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let home_path = "/proj/fc-home/src/main/kotlin/ComPekko4Home.kt";
+    let gate_path = "/proj/fc-gate/src/main/kotlin/ComPekko4Gate.kt";
+    let player_path = "/proj/fc-home/src/main/kotlin/PlayerActor.kt";
+    let invoker_path = "/proj/fc-home/src/main/kotlin/TellHomeInvoker.kt";
+    let channel_path = "/proj/fc-gate/src/main/kotlin/ChannelActor.kt";
+
+    let home_src = r#"package top.sololab.fc.home.actor
+import org.apache.pekko.actor.ActorRef
+import org.apache.pekko.actor.ActorSystem
+
+data class HolderParam(val actor: ActorRef)
+
+class ComPekko4Home {
+    lateinit var playerShardRegionProxy: ActorRef
+    lateinit var worldShardRegionProxy: ActorRef
+    private var hostedShardRegions: List<ActorRef> = emptyList()
+    private val directWorker: ActorRef = context.actorOf(PlayerActor.props(), "w")
+
+    fun initPekkoActors(actorSystem: ActorSystem) {
+        playerShardRegionProxy = startShardRegion(PlayerActor.props())
+        worldShardRegionProxy = shardRef()
+    }
+}
+"#;
+    let player_src = r#"package top.sololab.fc.home.actor
+import org.apache.pekko.actor.AbstractActor
+import org.apache.pekko.actor.Props
+
+class PlayerActor : AbstractActor() {
+    companion object {
+        fun props(): Props = Props.create(PlayerActor::class.java) { PlayerActor() }
+    }
+    override fun createReceive(): Receive = receiveBuilder().build()
+}
+"#;
+    let invoker_src = r#"package top.sololab.fc.home.remote
+import org.apache.pekko.actor.ActorRef
+import top.sololab.fc.home.actor.ComPekko4Home
+
+class TellHomeInvoker(private val comPekko4Home: ComPekko4Home) {
+    fun send(msg: Any) {
+        comPekko4Home.playerShardRegionProxy.tell(msg, ActorRef.noSender())
+    }
+}
+"#;
+    let gate_src = r#"package top.sololab.fc.gate.pekko
+import org.apache.pekko.actor.ActorRef
+
+class ComPekko4Gate {
+    lateinit var playerShardRegionProxy: ActorRef
+}
+"#;
+    let channel_src = r#"package top.sololab.fc.gate.pekko
+class ChannelActor(private val comPekko4Gate: ComPekko4Gate) {
+    fun forward(msg: Any) {
+        comPekko4Gate.playerShardRegionProxy.tell(msg, null)
+    }
+}
+"#;
+
+    host.add_file(home_path, home_src);
+    host.add_file(player_path, player_src);
+    host.add_file(invoker_path, invoker_src);
+    host.add_file(gate_path, gate_src);
+    host.add_file(channel_path, channel_src);
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: home_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: home_src.into(),
+    });
+
+    // Only `playerShardRegionProxy`, `worldShardRegionProxy`, and `directWorker` get Actor gutters (not `HolderParam` or `List<ActorRef>`).
+    let actor_ref_markers: Vec<_> = markers
+        .iter()
+        .filter(|m| m.command == openidea_akka_pekko_plugin::navigation::CMD_SHOW_ACTOR_REF_USAGES)
+        .collect();
+    assert_eq!(actor_ref_markers.len(), 3);
+    assert!(actor_ref_markers.iter().all(|m| m.icon.as_deref() == Some("icons/actor.svg")));
+
+    let player_ref_marker = actor_ref_markers
+        .iter()
+        .find(|m| m.tooltip.contains("playerShardRegionProxy"))
+        .expect("playerShardRegionProxy gutter");
+    let world_ref_marker = actor_ref_markers
+        .iter()
+        .find(|m| m.tooltip.contains("worldShardRegionProxy"))
+        .expect("worldShardRegionProxy gutter");
+    let direct_marker = actor_ref_markers
+        .iter()
+        .find(|m| m.tooltip.contains("directWorker"))
+        .expect("directWorker gutter");
+
+    host.on_search(move |query, _limit| {
+        if query.pattern == "PlayerActor" {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: player_path.into(),
+                        range: Range::new(Position::new(4, 6), Position::new(4, 17)),
+                    },
+                    line: "class PlayerActor : AbstractActor() {".into(),
+                }],
+                limit_hit: false,
+            })
+        } else {
+            Ok(openidea_plugin::TextSearch::default())
+        }
+    });
+
+    // 1. `worldShardRegionProxy` has a single assignment -> jumps directly without picker.
+    host.open_editor(home_path, "kotlin", home_src, &[]);
+    plugin
+        .run_command(
+            &world_ref_marker.command,
+            &host.invocation(),
+            world_ref_marker.argument.as_deref(),
+        )
+        .unwrap();
+    let w_editor = host.invocation().editor().unwrap();
+    assert_eq!(w_editor.path(), home_path);
+    assert_eq!(w_editor.selections().unwrap()[0].start.line, 14);
+
+    // 2. `directWorker` has inline initializer -> jumps directly to `PlayerActor`.
+    host.open_editor(home_path, "kotlin", home_src, &[]);
+    plugin
+        .run_command(
+            &direct_marker.command,
+            &host.invocation(),
+            direct_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().path(), player_path);
+
+    // 3. `playerShardRegionProxy` offers only `[Actor] PlayerActor` and assignment in `ComPekko4Home.kt`.
+    host.open_editor(home_path, "kotlin", home_src, &[]);
+    for (idx, expected_path) in [("0", player_path), ("1", home_path)] {
+        host.answer_next_prompt(Some(&[idx]));
+        plugin
+            .run_command(
+                &player_ref_marker.command,
+                &host.invocation(),
+                player_ref_marker.argument.as_deref(),
+            )
+            .unwrap();
+        assert_eq!(host.invocation().editor().unwrap().path(), expected_path);
+    }
+    host.answer_next_prompt(Some(&["2"]));
+    assert!(
+        plugin
+            .run_command(
+                &player_ref_marker.command,
+                &host.invocation(),
+                player_ref_marker.argument.as_deref(),
+            )
+            .is_err()
+    );
+}
