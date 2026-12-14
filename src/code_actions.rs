@@ -1,16 +1,22 @@
 //! Quick fixes for Classic Actor diagnostics.
 
 use crate::framework::ActorFramework;
-use crate::parser::{ActorClass, ParsedFile, SenderCapture, SourceLang, parse_source};
+use crate::parser::{ActorClass, ParsedFile, ParsedFileCache, SenderCapture, SourceLang};
 use openidea_plugin::providers::{CodeAction, Document};
 use openidea_plugin::{Position, Range, TextEdit};
 
-pub fn compute_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
+pub fn compute_code_actions(
+    doc: &Document,
+    selection: Range,
+    parse_cache: &mut ParsedFileCache,
+) -> Vec<CodeAction> {
     let Some(lang) = SourceLang::from_language_id(&doc.language).or_else(|| SourceLang::from_path(&doc.path))
     else {
         return Vec::new();
     };
-    let parsed = parse_source(&doc.text, lang);
+    let Some(parsed) = parse_cache.get_or_parse_if_relevant(&doc.path, &doc.text, lang) else {
+        return Vec::new();
+    };
     let mut actions = Vec::new();
 
     if let Some(cap) = parsed

@@ -5,6 +5,94 @@ use crate::framework::{
     ActorFramework, ActorKind, DetectedFrameworks, MESSAGE_HANDLER_METHODS, detect_frameworks,
 };
 use openidea_plugin::{Position, Range};
+use std::sync::Arc;
+
+/// Maximum source file size (512 KiB) parsed on the latency-sensitive edit path.
+pub const MAX_EDIT_PARSE_BYTES: usize = 512 * 1024;
+
+/// Cheap pre-filter indicating whether a JVM file can produce Akka/Pekko/HOCON results.
+pub fn might_contain_akka_or_hocon(text: &str) -> bool {
+    text.contains("akka")
+        || text.contains("pekko")
+        || text.contains("tapio")
+        || text.contains("typesafe.config")
+        || text.contains("Actor")
+}
+
+#[derive(Clone)]
+struct CachedParseEntry {
+    path: String,
+    lang: SourceLang,
+    hash: u64,
+    text: String,
+    parsed: Arc<ParsedFile>,
+}
+
+/// Small MRU cache avoiding repeated `parse_source` calls across diagnostics/gutter/code-actions/completion.
+#[derive(Default)]
+pub struct ParsedFileCache {
+    entries: Vec<CachedParseEntry>,
+    parse_count: usize,
+}
+
+impl ParsedFileCache {
+    pub fn get_or_parse_if_relevant(
+        &mut self,
+        path: &str,
+        text: &str,
+        lang: SourceLang,
+    ) -> Option<Arc<ParsedFile>> {
+        if text.len() > MAX_EDIT_PARSE_BYTES || !might_contain_akka_or_hocon(text) {
+            return None;
+        }
+        Some(self.get_or_parse(path, text, lang))
+    }
+
+    pub fn get_or_parse(&mut self, path: &str, text: &str, lang: SourceLang) -> Arc<ParsedFile> {
+        let hash = fnv1a_64(text.as_bytes());
+        if let Some(idx) = self.entries.iter().position(|e| {
+            e.hash == hash && e.text.len() == text.len() && e.lang == lang && e.path == path && e.text == text
+        }) {
+            if idx != 0 {
+                let entry = self.entries.remove(idx);
+                self.entries.insert(0, entry);
+            }
+            return Arc::clone(&self.entries[0].parsed);
+        }
+
+        self.parse_count += 1;
+        let parsed = Arc::new(parse_source(text, lang));
+        if text.len() <= MAX_EDIT_PARSE_BYTES {
+            self.entries.insert(
+                0,
+                CachedParseEntry {
+                    path: path.to_owned(),
+                    lang,
+                    hash,
+                    text: text.to_owned(),
+                    parsed: Arc::clone(&parsed),
+                },
+            );
+            if self.entries.len() > 2 {
+                self.entries.truncate(2);
+            }
+        }
+        parsed
+    }
+
+    pub fn parse_count(&self) -> usize {
+        self.parse_count
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 
 /// Supported JVM languages in Milestone 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,42 +123,59 @@ impl SourceLang {
     }
 }
 
-/// Incremental UTF-16 position mapper matching OpenIDEA's 0-based UTF-16 coordinates.
+/// Indexed UTF-16 position mapper matching OpenIDEA's 0-based UTF-16 coordinates.
 pub struct Positions<'a> {
     text: &'a str,
-    at: usize,
-    pos: Position,
+    line_starts: Vec<usize>,
+    is_ascii: bool,
+    last_line: usize,
 }
 
 impl<'a> Positions<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, at: 0, pos: Position::new(0, 0) }
+        let bytes = text.as_bytes();
+        let mut line_starts = Vec::with_capacity(bytes.len() / 32 + 1);
+        line_starts.push(0);
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self {
+            text,
+            line_starts,
+            is_ascii: text.is_ascii(),
+            last_line: 0,
+        }
     }
 
     pub fn of(&mut self, byte_offset: usize) -> Position {
         let target = byte_offset.min(self.text.len());
-        if target >= self.at {
-            for c in self.text[self.at..target].chars() {
-                if c == '\n' {
-                    self.pos = Position::new(self.pos.line + 1, 0);
-                } else {
-                    self.pos.character += c.len_utf16() as u32;
-                }
-            }
+        let line_idx = if let Some(&cur_start) = self.line_starts.get(self.last_line)
+            && target >= cur_start
+            && self
+                .line_starts
+                .get(self.last_line + 1)
+                .is_none_or(|&next_start| target < next_start)
+        {
+            self.last_line
         } else {
-            let back = &self.text[target..self.at];
-            let newlines = back.matches('\n').count() as u32;
-            if newlines == 0 {
-                let delta: u32 = back.chars().map(|c| c.len_utf16() as u32).sum();
-                self.pos.character = self.pos.character.saturating_sub(delta);
+            let idx = self.line_starts.partition_point(|&s| s <= target).saturating_sub(1);
+            self.last_line = idx;
+            idx
+        };
+        let line_start = self.line_starts[line_idx];
+        let col = if self.is_ascii {
+            (target - line_start) as u32
+        } else {
+            let slice = &self.text[line_start..target];
+            if slice.is_ascii() {
+                (target - line_start) as u32
             } else {
-                let line_start = self.text[..target].rfind('\n').map_or(0, |i| i + 1);
-                let col: u32 = self.text[line_start..target].chars().map(|c| c.len_utf16() as u32).sum();
-                self.pos = Position::new(self.pos.line.saturating_sub(newlines), col);
+                slice.chars().map(|c| c.len_utf16() as u32).sum()
             }
-        }
-        self.at = target;
-        self.pos
+        };
+        Position::new(line_idx as u32, col)
     }
 
     pub fn range(&mut self, start: usize, end: usize) -> Range {
@@ -542,6 +647,17 @@ pub struct ParsedFile {
     pub routers: Vec<RouterDecl>,
 }
 
+/// Lightweight parse extracting only declared types (no Akka/Pekko/string/HOCON scanners).
+pub fn parse_types_only(text: &str, lang: SourceLang) -> Vec<DeclaredType> {
+    let tokens = tokenize(text, lang);
+    let mut positions = Positions::new(text);
+    let package = parse_package(&tokens);
+    let frameworks = DetectedFrameworks::default();
+    let (all_types, _, _) =
+        parse_types_and_actors(text, &tokens, lang, package.as_deref(), &frameworks, &mut positions);
+    all_types
+}
+
 pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
     let tokens = tokenize(text, lang);
     let mut positions = Positions::new(text);
@@ -554,7 +670,11 @@ pub fn parse_source(text: &str, lang: SourceLang) -> ParsedFile {
 
     let (all_types, actors, static_spans) =
         parse_types_and_actors(text, &tokens, lang, package.as_deref(), &frameworks, &mut positions);
-    let string_constants = scan_string_constants(text, &tokens, lang, &mut positions);
+    let string_constants = if text.contains('"') {
+        scan_string_constants(text, &tokens, lang, &mut positions)
+    } else {
+        Vec::new()
+    };
     let (state_handlers, behavior_transitions) =
         scan_state_handlers_and_transitions(text, &tokens, lang, &actors, &mut positions);
     let (sender_captures, blocking_calls) = scan_actor_bodies(
@@ -754,6 +874,25 @@ fn matching_delimiter(tokens: &[Token<'_>], open_idx: usize, open: &str, close: 
     None
 }
 
+fn matching_angle_bounded(tokens: &[Token<'_>], open_idx: usize, max_tokens: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let limit = (open_idx + max_tokens).min(tokens.len());
+    for (idx, tok) in tokens.iter().enumerate().take(limit).skip(open_idx) {
+        match tok.text {
+            "<" => depth += 1,
+            ">" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            ";" | "{" | "}" => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_types_and_actors(
     text: &str,
     tokens: &[Token<'_>],
@@ -785,8 +924,10 @@ fn parse_types_and_actors(
             continue;
         }
 
-        // Track Kotlin `companion object { ... }` and Java `static ... { ... }` scopes for Props safety.
-        if lang == SourceLang::Kotlin
+        // Track Kotlin `companion object { ... }` and Java `static ... { ... }` scopes for Props safety
+        // only when an Actor framework is present in the file.
+        if !frameworks.is_empty()
+            && lang == SourceLang::Kotlin
             && tok.is_ident()
             && tok.text == "companion"
             && tokens.get(i + 1).is_some_and(|t| t.is_ident() && t.text == "object")
@@ -795,7 +936,8 @@ fn parse_types_and_actors(
         {
             static_spans.push((tokens[open_idx].start, tokens[close_idx].end));
         }
-        if lang == SourceLang::Java
+        if !frameworks.is_empty()
+            && lang == SourceLang::Java
             && tok.is_ident()
             && tok.text == "static"
             && !tokens.get(i + 1).is_some_and(|t| t.is_ident() && matches!(t.text, "class" | "interface" | "enum"))
@@ -851,7 +993,7 @@ fn parse_types_and_actors(
         // Advance past type params / constructor params to look for inheritance clause and `{`.
         let mut scan = i + 2;
         if tokens.get(scan).map(|t| t.text) == Some("<")
-            && let Some(end) = matching_delimiter(tokens, scan, "<", ">")
+            && let Some(end) = matching_angle_bounded(tokens, scan, 128)
         {
             scan = end + 1;
         } else if tokens.get(scan).map(|t| t.text) == Some("[")
@@ -2099,10 +2241,9 @@ fn extract_target_from_props_tokens(
             if lang == SourceLang::Scala
                 && tokens.get(idx + 1).map(|t| t.text) == Some("[")
                 && let Some(close) = matching_delimiter(tokens, idx + 1, "[", "]")
+                && let Some(t) = tokens[idx + 2..close].iter().rev().find(|t| t.is_ident())
             {
-                if let Some(t) = tokens[idx + 2..close].iter().rev().find(|t| t.is_ident()) {
-                    return (Some(t.clean_ident().to_owned()), Some(positions.range(t.start, t.end)));
-                }
+                return (Some(t.clean_ident().to_owned()), Some(positions.range(t.start, t.end)));
             }
             if lang == SourceLang::Scala
                 && tokens.get(idx + 1).map(|t| t.text) == Some("(")

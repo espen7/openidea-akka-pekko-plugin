@@ -4,6 +4,10 @@ use crate::framework::ALL_FRAMEWORKS;
 use crate::parser::Positions;
 use openidea_plugin::{Position, Project, Range};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+const MAX_CONF_FILE_BYTES: usize = 512 * 1024;
+const HOCON_INDEX_BUDGET: Duration = Duration::from_millis(2000);
 
 /// Built-in default dispatchers that do not require an entry in `application.conf`.
 const BUILTIN_DISPATCHERS: &[&str] = &[
@@ -602,14 +606,21 @@ impl ProjectHoconIndex {
             ..Self::default()
         };
 
+        let started = Instant::now();
         let Ok(conf_paths) = project.find_files("**/*.conf", 128) else {
             return index;
         };
 
         for path in conf_paths {
+            if started.elapsed() >= HOCON_INDEX_BUDGET {
+                break;
+            }
             let Ok(text) = project.read_file(&path) else {
                 continue;
             };
+            if text.len() > MAX_CONF_FILE_BYTES {
+                continue;
+            }
             let parsed = parse_hocon(&text);
             if parsed.allow_java_serialization_off {
                 index.allow_java_serialization_off = true;

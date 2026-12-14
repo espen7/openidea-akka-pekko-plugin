@@ -7,7 +7,7 @@ use crate::hocon::{
 use crate::navigation::{
     is_type_symbol_kind, project_of, resolve_constant_value_fast, resolve_helper_arg_kind_fast,
 };
-use crate::parser::{HoconRefKind, ParsedFile, SourceLang, parse_source};
+use crate::parser::{HoconRefKind, ParsedFile, ParsedFileCache, SourceLang};
 use openidea_plugin::diagnostics::Diagnostic;
 use openidea_plugin::providers::Document;
 use openidea_plugin::{Project, Severity};
@@ -21,7 +21,11 @@ pub const CODE_MISSING_HOCON_KEY: &str = "akka-pekko/missing-hocon-key";
 pub const CODE_UNRESOLVED_HOCON_CLASS: &str = "akka-pekko/unresolved-hocon-class";
 pub const CODE_UNREGISTERED_SERIALIZATION: &str = "akka-pekko/unregistered-serialization";
 
-pub fn analyze_document(doc: &Document, hocon_cache: &mut HoconCache) -> Vec<Diagnostic> {
+pub fn analyze_document(
+    doc: &Document,
+    hocon_cache: &mut HoconCache,
+    parse_cache: &mut ParsedFileCache,
+) -> Vec<Diagnostic> {
     if is_hocon_document(&doc.path, &doc.language) {
         let parsed = parse_hocon(&doc.text);
         if parsed.dispatcher_refs.is_empty()
@@ -51,7 +55,9 @@ pub fn analyze_document(doc: &Document, hocon_cache: &mut HoconCache) -> Vec<Dia
     else {
         return Vec::new();
     };
-    let parsed = parse_source(&doc.text, lang);
+    let Some(parsed) = parse_cache.get_or_parse_if_relevant(&doc.path, &doc.text, lang) else {
+        return Vec::new();
+    };
     let needs_project = !parsed.hocon_refs.is_empty()
         || !parsed.props_helper_calls.is_empty()
         || !parsed.send_calls.is_empty();

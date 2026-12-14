@@ -5,8 +5,13 @@ use crate::hocon::HoconCache;
 use crate::navigation::project_of;
 use crate::parser::{EventOpKind, SendKind, SourceLang, SpawnKind, parse_source};
 use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent, Viewport};
-use openidea_plugin::{Error, Invocation, Location, PickItem, Position, Project, host};
+use openidea_plugin::{Error, Invocation, Location, PickItem, Position, Project, TextQuery, host};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+const OVERVIEW_SCAN_BUDGET: Duration = Duration::from_millis(3200);
+const MAX_OVERVIEW_FILE_BYTES: usize = 512 * 1024;
+const DIRECT_SCAN_THRESHOLD: usize = 120;
 
 pub const VIEW_ACTORS: &str = "actors";
 pub const CMD_OPEN_ACTOR_OVERVIEW: &str = "open-actor-overview";
@@ -103,11 +108,13 @@ pub struct ProjectActorOverview {
     singleton_proxies: Vec<SingletonProxyInfo>,
     event_channels: BTreeMap<String, EventChannelInfo>,
     routers: Vec<RouterInfo>,
+    truncated: bool,
 }
 
 #[derive(Default)]
 pub struct ActorOverviewState {
     cached: Option<ProjectActorOverview>,
+    cached_modules: Option<(String, u64, Vec<String>)>,
     force_refresh: bool,
     mode: OverviewMode,
     scope: OverviewScope,
@@ -117,6 +124,19 @@ pub struct ActorOverviewState {
 }
 
 impl ActorOverviewState {
+    fn modules_for(&mut self, project: &Project, root: &str) -> Vec<String> {
+        let generation = project.generation().unwrap_or(0);
+        if let Some((cached_root, cached_gen, modules)) = &self.cached_modules
+            && cached_root == root
+            && *cached_gen == generation
+        {
+            return modules.clone();
+        }
+        let modules = discover_modules(project, root);
+        self.cached_modules = Some((root.to_owned(), generation, modules.clone()));
+        modules
+    }
+
     pub fn get_or_build(
         &mut self,
         project: &Project,
@@ -165,12 +185,14 @@ impl ActorOverviewState {
 
         let root = project.root().unwrap_or_default();
         let editor_path = ctx.editor().map(|e| e.path());
-        let active_scope_dir = resolve_active_scope_dir(
-            &project,
-            &root,
-            &self.scope,
-            editor_path.as_deref(),
-        );
+        let active_scope_dir = match &self.scope {
+            OverviewScope::AllProject => None,
+            OverviewScope::Module(m) => Some(m.clone()),
+            OverviewScope::CurrentModule => editor_path.as_deref().and_then(|epath| {
+                let modules = self.modules_for(&project, &root);
+                resolve_module_for_path(&modules, &root, epath)
+            }),
+        };
 
         // Ensure HOCON index is fresh before borrowing `self` for overview build.
         let _ = hocon_cache.get_or_refresh(&project);
@@ -216,6 +238,9 @@ impl ActorOverviewState {
             }
             if routers > 0 {
                 parts.push(format!("{routers} Routers"));
+            }
+            if overview.truncated {
+                parts.push("Partial".to_owned());
             }
             parts.join(" · ")
         };
@@ -263,7 +288,7 @@ impl ActorOverviewState {
                     return Ok(());
                 };
                 let root = project.root().unwrap_or_default();
-                let modules = discover_modules(&project, &root);
+                let modules = self.modules_for(&project, &root);
                 let mut pick_items = vec![
                     PickItem::new("current", "Current File Module")
                         .description("Follow the active editor's subproject"),
@@ -325,13 +350,27 @@ impl ActorOverviewState {
             return Vec::new();
         }
 
+        let mut actors_by_name: HashMap<&str, &OverviewActor> =
+            HashMap::with_capacity(overview.actors.len());
+        for a in &overview.actors {
+            actors_by_name.entry(a.name.as_str()).or_insert(a);
+        }
+
         let mut items = Vec::new();
         if self.mode == OverviewMode::Flat {
             let mut sorted: Vec<&OverviewActor> = overview.actors.iter().collect();
             sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.fqn.cmp(&b.fqn)));
             for actor in sorted {
                 let mut visited = BTreeSet::new();
-                self.push_actor_subtree(overview, actor, None, "flat", None, &mut visited, &mut items);
+                self.push_actor_subtree(
+                    &actors_by_name,
+                    actor,
+                    None,
+                    "flat",
+                    None,
+                    &mut visited,
+                    &mut items,
+                );
             }
             return items;
         }
@@ -398,7 +437,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Actor Hierarchy")
-                    .icon("folder")
+                    .icon("hierarchy")
                     .detail(&format!("{} root(s)", hierarchy_roots.len()))
                     .expandable(expanded),
             );
@@ -410,7 +449,7 @@ impl ActorOverviewState {
                         .contains(&root.name)
                         .then_some("Root");
                     self.push_actor_subtree(
-                        overview,
+                        &actors_by_name,
                         root,
                         Some(gkey),
                         "hier",
@@ -437,7 +476,7 @@ impl ActorOverviewState {
             let count = visible_regions.len() + sharding_fallback_actors.len();
             items.push(
                 TreeItem::new(gkey, "Cluster Sharding")
-                    .icon("folder")
+                    .icon("layers")
                     .detail(&format!("{count} shard(s)"))
                     .expandable(expanded),
             );
@@ -446,11 +485,11 @@ impl ActorOverviewState {
                     let ent_actor = region
                         .entity_actor_name
                         .as_deref()
-                        .and_then(|ent_name| overview.actors.iter().find(|a| a.name == ent_name));
+                        .and_then(|ent_name| actors_by_name.get(ent_name).copied());
                     if let Some(ent_actor) = ent_actor {
                         let mut visited = BTreeSet::new();
                         self.push_actor_subtree(
-                            overview,
+                            &actors_by_name,
                             ent_actor,
                             Some(gkey),
                             &format!("shard:{}", region.id),
@@ -469,7 +508,7 @@ impl ActorOverviewState {
                         items.push(
                             TreeItem::new(&rkey, ent_name)
                                 .parent(gkey)
-                                .icon("module")
+                                .icon("class")
                                 .detail("ShardEntity"),
                         );
                         continue;
@@ -482,7 +521,7 @@ impl ActorOverviewState {
                     } else {
                         "ShardRegion"
                     };
-                    let region_icon = if region.is_proxy { "symlink-mark" } else { "layers" };
+                    let region_icon = if region.is_proxy { "external-link" } else { "layers" };
                     let mut node = TreeItem::new(&rkey, &region.type_name)
                         .parent(gkey)
                         .icon(region_icon)
@@ -499,7 +538,7 @@ impl ActorOverviewState {
                             items.push(
                                 TreeItem::new(&mkey, &msg.message_type)
                                     .parent(&rkey)
-                                    .icon("vcs-outgoing")
+                                    .icon("arrow-right")
                                     .detail(&msg.detail),
                             );
                         }
@@ -509,7 +548,7 @@ impl ActorOverviewState {
                 for actor in &sharding_fallback_actors {
                     let mut visited = BTreeSet::new();
                     self.push_actor_subtree(
-                        overview,
+                        &actors_by_name,
                         actor,
                         Some(gkey),
                         "shard-base",
@@ -528,7 +567,7 @@ impl ActorOverviewState {
             let count = overview.singletons.len() + overview.singleton_proxies.len();
             items.push(
                 TreeItem::new(gkey, "Cluster Singletons")
-                    .icon("folder")
+                    .icon("pin")
                     .detail(&format!("{count} item(s)"))
                     .expandable(expanded),
             );
@@ -538,7 +577,7 @@ impl ActorOverviewState {
                     let linked_actor = s
                         .actor_name
                         .as_deref()
-                        .and_then(|act_name| overview.actors.iter().find(|a| a.name == act_name));
+                        .and_then(|act_name| actors_by_name.get(act_name).copied());
                     let has_proxies = !s.proxies.is_empty();
                     let s_exp = has_proxies && self.expanded_nodes.contains(&skey);
                     self.node_locations.insert(
@@ -562,9 +601,12 @@ impl ActorOverviewState {
                         }
                         (None, _) => "Singleton".to_owned(),
                     };
+                    let s_icon = linked_actor
+                        .map(|act| actor_role_icon(act, Some("Singleton")))
+                        .unwrap_or("pin");
                     let mut node = TreeItem::new(&skey, label)
                         .parent(gkey)
-                        .icon("star")
+                        .icon(s_icon)
                         .detail(&detail);
                     if has_proxies {
                         node = node.expandable(s_exp);
@@ -578,7 +620,7 @@ impl ActorOverviewState {
                             items.push(
                                 TreeItem::new(&pkey, &plabel)
                                     .parent(&skey)
-                                    .icon("symlink-mark")
+                                    .icon("external-link")
                                     .detail(&format!("Proxy -> {}", p.singleton_path)),
                             );
                         }
@@ -591,7 +633,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&pkey, &plabel)
                             .parent(gkey)
-                            .icon("symlink-mark")
+                            .icon("external-link")
                             .detail(&format!("Proxy -> {}", p.singleton_path)),
                     );
                 }
@@ -604,7 +646,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Other Actors")
-                    .icon("folder")
+                    .icon("list")
                     .detail(&format!("{} actor(s)", standalone_actors.len()))
                     .expandable(expanded),
             );
@@ -612,7 +654,7 @@ impl ActorOverviewState {
                 for actor in &standalone_actors {
                     let mut visited = BTreeSet::new();
                     self.push_actor_subtree(
-                        overview,
+                        &actors_by_name,
                         actor,
                         Some(gkey),
                         "standalone",
@@ -630,7 +672,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "EventStream / EventBus")
-                    .icon("folder")
+                    .icon("bell")
                     .detail(&format!("{} event(s)", overview.event_channels.len()))
                     .expandable(expanded),
             );
@@ -646,7 +688,7 @@ impl ActorOverviewState {
                     items.push(
                         TreeItem::new(&ekey, event_type)
                             .parent(gkey)
-                            .icon("bell")
+                            .icon("db-trigger")
                             .detail(&detail)
                             .expandable(e_exp),
                     );
@@ -657,7 +699,7 @@ impl ActorOverviewState {
                             items.push(
                                 TreeItem::new(&pkey, &format!("Pub: {}", p.message_type))
                                     .parent(&ekey)
-                                    .icon("vcs-outgoing")
+                                    .icon("arrow-right")
                                     .detail(&p.detail),
                             );
                         }
@@ -667,7 +709,7 @@ impl ActorOverviewState {
                             items.push(
                                 TreeItem::new(&skey, &format!("Sub: {}", s.message_type))
                                     .parent(&ekey)
-                                    .icon("vcs-incoming")
+                                    .icon("arrow-left")
                                     .detail(&s.detail),
                             );
                         }
@@ -682,7 +724,7 @@ impl ActorOverviewState {
             let expanded = !self.collapsed_groups.contains(gkey);
             items.push(
                 TreeItem::new(gkey, "Routers")
-                    .icon("folder")
+                    .icon("toolwindow-ports")
                     .detail(&format!("{} router(s)", overview.routers.len()))
                     .expandable(expanded),
             );
@@ -711,7 +753,7 @@ impl ActorOverviewState {
     #[allow(clippy::too_many_arguments)]
     fn push_actor_subtree(
         &mut self,
-        overview: &ProjectActorOverview,
+        actors_by_name: &HashMap<&str, &OverviewActor>,
         actor: &OverviewActor,
         parent: Option<&str>,
         prefix: &str,
@@ -751,10 +793,10 @@ impl ActorOverviewState {
 
         // Child Actors (`context.actorOf`)
         for (idx, edge) in actor.children.iter().enumerate() {
-            if let Some(child_actor) = overview.actors.iter().find(|a| a.name == edge.child_name) {
+            if let Some(child_actor) = actors_by_name.get(edge.child_name.as_str()).copied() {
                 let child_prefix = format!("{akey}:ch{idx}");
                 self.push_actor_subtree(
-                    overview,
+                    actors_by_name,
                     child_actor,
                     Some(&akey),
                     &child_prefix,
@@ -790,6 +832,7 @@ impl ProjectActorOverview {
         root: String,
         scope_dir: Option<String>,
     ) -> Self {
+        let started = Instant::now();
         let mut overview = Self {
             root: root.clone(),
             generation,
@@ -820,14 +863,29 @@ impl ProjectActorOverview {
             }
         }
 
+        // On large projects, pre-filter candidate files via native host search so we
+        // don't read thousands of unrelated source files across the WASM boundary.
+        if file_paths.len() > DIRECT_SCAN_THRESHOLD
+            && let Some((matched, hit_limit)) = prefilter_overview_files(project, &root, scope_dir.as_deref())
+        {
+            file_paths = matched;
+            if hit_limit {
+                overview.truncated = true;
+            }
+        }
+
         let hocon_index = hocon_cache.get_or_refresh(project).cloned();
         let mut shard_region_senders: BTreeMap<String, Vec<MessageEntry>> = BTreeMap::new();
 
         for path in file_paths {
+            if started.elapsed() >= OVERVIEW_SCAN_BUDGET {
+                overview.truncated = true;
+                break;
+            }
             let Ok(text) = project.read_file(&path) else {
                 continue;
             };
-            if !might_contain_actor_or_protocol(&text) {
+            if text.len() > MAX_OVERVIEW_FILE_BYTES || !might_contain_actor_or_protocol(&text) {
                 continue;
             }
             let Some(lang) = SourceLang::from_path(&path) else {
@@ -1107,10 +1165,7 @@ fn actor_role_icon(actor: &OverviewActor, badge: Option<&str>) -> &'static str {
         return "database";
     }
     match badge {
-        Some("Root") => "runnable-mark",
-        Some("Entity") | Some("ShardEntity") => "module",
-        Some("Singleton") => "star",
-        _ if actor.shard_base_hint.is_some() => "module",
+        Some("Root") => "toolwindow-services",
         _ => "class",
     }
 }
@@ -1192,30 +1247,63 @@ fn discover_modules(project: &Project, root: &str) -> Vec<String> {
     modules.into_iter().collect()
 }
 
-fn resolve_active_scope_dir(
+fn prefilter_overview_files(
     project: &Project,
     root: &str,
-    scope: &OverviewScope,
-    editor_path: Option<&str>,
-) -> Option<String> {
-    match scope {
-        OverviewScope::AllProject => None,
-        OverviewScope::Module(m) => Some(m.clone()),
-        OverviewScope::CurrentModule => {
-            let epath = editor_path?;
-            let rel = relative_to_root(epath, root).replace('\\', "/");
-            let modules = discover_modules(project, root);
-            let best = modules
-                .into_iter()
-                .filter(|m| rel == *m || rel.starts_with(&format!("{m}/")))
-                .max_by_key(|m| m.len());
-            best.or_else(|| {
-                rel.split_once("/src/")
-                    .map(|(prefix, _)| prefix.to_owned())
-                    .filter(|p| !p.is_empty())
-            })
+    scope_dir: Option<&str>,
+) -> Option<(BTreeSet<String>, bool)> {
+    let include = match scope_dir {
+        Some(dir) => vec![
+            format!("{dir}/**/*.java"),
+            format!("{dir}/**/*.kt"),
+            format!("{dir}/**/*.kts"),
+            format!("{dir}/**/*.scala"),
+        ],
+        None => vec![
+            "**/*.java".to_owned(),
+            "**/*.kt".to_owned(),
+            "**/*.kts".to_owned(),
+            "**/*.scala".to_owned(),
+        ],
+    };
+    let query = TextQuery {
+        pattern: "akka|pekko|tapio|Actor|Props|props|actorOf|Shard|shard|Singleton|eventStream|EventBus|eventBus|FromConfig|RoundRobinPool|RandomPool|SmallestMailboxPool|BalancingPool|BroadcastPool|ScatterGatherFirstCompletedPool|TailChoppingPool|ConsistentHashingPool|RoundRobinGroup|RandomGroup|BroadcastGroup|ScatterGatherFirstCompletedGroup|TailChoppingGroup|ConsistentHashingGroup|createReceive|onReceive".to_owned(),
+        regex: true,
+        case_sensitive: true,
+        whole_word: false,
+        include,
+        exclude: vec![],
+    };
+    let search = project.search_text(&query, 10_000).ok()?;
+    let mut paths = BTreeSet::new();
+    for m in search.matches {
+        let p = m.location.path;
+        if p.ends_with("build.gradle.kts") || p.ends_with("settings.gradle.kts") {
+            continue;
         }
+        if let Some(dir) = scope_dir {
+            let rel = relative_to_root(&p, root);
+            if !(rel == dir || rel.starts_with(&format!("{dir}/"))) {
+                continue;
+            }
+        }
+        paths.insert(p);
     }
+    Some((paths, search.limit_hit))
+}
+
+fn resolve_module_for_path(modules: &[String], root: &str, editor_path: &str) -> Option<String> {
+    let rel = relative_to_root(editor_path, root).replace('\\', "/");
+    let best = modules
+        .iter()
+        .filter(|m| rel == **m || rel.starts_with(&format!("{m}/")))
+        .max_by_key(|m| m.len())
+        .cloned();
+    best.or_else(|| {
+        rel.split_once("/src/")
+            .map(|(prefix, _)| prefix.to_owned())
+            .filter(|p| !p.is_empty())
+    })
 }
 
 #[allow(dead_code)]

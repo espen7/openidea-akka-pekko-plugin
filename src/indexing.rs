@@ -1,17 +1,48 @@
 //! Background document indexer publishing Actor/Type definitions, Props references, and HOCON edges.
 
 use crate::hocon::{is_hocon_document, parse_hocon};
-use crate::parser::{EventOpKind, SourceLang, parse_source};
+use crate::navigation::is_type_symbol_kind;
+use crate::parser::{
+    EventOpKind, SourceLang, might_contain_akka_or_hocon, parse_source, parse_types_only,
+};
 use openidea_plugin::indexing::{Anchor, Document, Edges};
+
+/// Maximum file size (512 KiB) for full source/HOCON parsing during background indexing.
+const MAX_INDEX_FILE_BYTES: usize = 512 * 1024;
 
 pub fn index_document(doc: &Document) -> Edges {
     if is_hocon_document(&doc.path, "") {
+        if doc.text.len() > MAX_INDEX_FILE_BYTES {
+            return Edges::default();
+        }
         return index_hocon_document(doc);
     }
 
     let Some(lang) = SourceLang::from_path(&doc.path) else {
         return Edges::default();
     };
+
+    if doc.text.len() > MAX_INDEX_FILE_BYTES {
+        return edges_from_host_symbols(doc);
+    }
+
+    if !might_contain_akka_or_hocon(&doc.text) {
+        let mut edges = Edges::default();
+        for decl in parse_types_only(&doc.text, lang) {
+            edges.definitions.push(Anchor {
+                key: format!("class#{}", decl.name),
+                range: decl.name_range,
+            });
+            if decl.fqn != decl.name {
+                edges.definitions.push(Anchor {
+                    key: format!("class#{}", decl.fqn),
+                    range: decl.name_range,
+                });
+            }
+        }
+        return edges;
+    }
+
     let parsed = parse_source(&doc.text, lang);
     let mut edges = Edges::default();
 
@@ -136,5 +167,26 @@ fn index_hocon_document(doc: &Document) -> Edges {
         });
     }
 
+    edges
+}
+
+fn edges_from_host_symbols(doc: &Document) -> Edges {
+    let mut edges = Edges::default();
+    for sym in &doc.symbols {
+        if is_type_symbol_kind(&sym.kind) {
+            edges.definitions.push(Anchor {
+                key: format!("class#{}", sym.name),
+                range: sym.range,
+            });
+            if let Some(container) = &sym.container
+                && !container.is_empty()
+            {
+                edges.definitions.push(Anchor {
+                    key: format!("class#{container}.{}", sym.name),
+                    range: sym.range,
+                });
+            }
+        }
+    }
     edges
 }

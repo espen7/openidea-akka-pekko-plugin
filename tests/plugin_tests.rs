@@ -509,6 +509,7 @@ class OrderActor(worker: ActorRef) extends Actor {
         .iter()
         .find(|m| m.tooltip.contains("my-io-dispatcher"))
         .expect("dispatcher gutter marker");
+    assert_eq!(disp_marker.icon.as_deref(), Some("icons/hocon_ref.svg"));
 
     host.on_search(move |query, _limit| {
         assert_eq!(query.pattern, "my-io-dispatcher");
@@ -1004,6 +1005,12 @@ object Caller {
         .iter()
         .find(|m| m.tooltip.contains("Actor state `active`"))
         .expect("state handler gutter");
+    assert_eq!(to_callers.icon.as_deref(), Some("icons/state_handler.svg"));
+    let to_state = markers
+        .iter()
+        .find(|m| m.tooltip.contains("Transition `become(active)`"))
+        .expect("become transition gutter");
+    assert_eq!(to_state.icon.as_deref(), Some("icons/state_become.svg"));
     host.open_editor(worker_path, "kotlin", worker_src, &[]);
     plugin
         .run_command(
@@ -1084,6 +1091,7 @@ class OrderActor : AbstractActor() {
         .iter()
         .find(|m| m.tooltip.contains("Sends `PlaceOrder`"))
         .expect("send gutter");
+    assert_eq!(send_marker.icon.as_deref(), Some("icons/msg_send.svg"));
     plugin
         .run_command(
             &send_marker.command,
@@ -1104,6 +1112,7 @@ class OrderActor : AbstractActor() {
         .iter()
         .find(|m| m.tooltip.contains("Handles `PlaceOrder`"))
         .expect("handler gutter");
+    assert_eq!(handler_marker.icon.as_deref(), Some("icons/msg_handle.svg"));
     plugin
         .run_command(
             &handler_marker.command,
@@ -1221,16 +1230,16 @@ fun startSharding(system: ActorSystem) {
     let Body::Tree(items) = view.body else {
         panic!("expected tree body");
     };
-    assert!(items.iter().any(|i| i.key == "group:hierarchy" && i.label == "Actor Hierarchy" && i.icon.as_deref() == Some("folder")));
-    assert!(items.iter().any(|i| i.key == "group:sharding" && i.label == "Cluster Sharding" && i.icon.as_deref() == Some("folder")));
-    assert!(items.iter().any(|i| i.label == "SupervisorActor" && i.icon.as_deref() == Some("runnable-mark")));
+    assert!(items.iter().any(|i| i.key == "group:hierarchy" && i.label == "Actor Hierarchy" && i.icon.as_deref() == Some("hierarchy")));
+    assert!(items.iter().any(|i| i.key == "group:sharding" && i.label == "Cluster Sharding" && i.icon.as_deref() == Some("layers")));
+    assert!(items.iter().any(|i| i.label == "SupervisorActor" && i.icon.as_deref() == Some("toolwindow-services")));
     assert!(items.iter().any(|i| {
         i.label == "PlayerActor"
             && !i.expandable
             && i.parent.as_deref() == Some("group:sharding")
-            && i.icon.as_deref() == Some("module")
+            && i.icon.as_deref() == Some("class")
     }));
-    assert!(items.iter().any(|i| i.label == "InventoryActor" && !i.expandable && i.icon.as_deref() == Some("module") && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
+    assert!(items.iter().any(|i| i.label == "InventoryActor" && !i.expandable && i.icon.as_deref() == Some("class") && i.detail.as_deref().unwrap_or("").contains("ShardManagedActor")));
 
     // 2. Clicking a Shard Actor (`PlayerActor` / `InventoryActor`) or parent Actor (`SupervisorActor`) jumps directly to class.
     let player_key = items.iter().find(|i| i.label == "PlayerActor").unwrap().key.clone();
@@ -1305,7 +1314,7 @@ fun startSingleton(system: ActorSystem) {
         Some("1 Actors · 0 Persistent · 0 ShardRegions · 1 Singletons")
     );
     let Body::Tree(items) = view.body else { panic!() };
-    assert!(items.iter().any(|i| i.key == "group:singletons" && i.label == "Cluster Singletons"));
+    assert!(items.iter().any(|i| i.key == "group:singletons" && i.label == "Cluster Singletons" && i.icon.as_deref() == Some("pin")));
     let s_item = items
         .iter()
         .find(|i| {
@@ -1314,6 +1323,7 @@ fun startSingleton(system: ActorSystem) {
                 && i.detail.as_deref().unwrap_or("").contains("globalClock")
         })
         .expect("Singleton node");
+    assert_eq!(s_item.icon.as_deref(), Some("class"));
     let skey = s_item.key.clone();
 
     // Clicking Singleton Actor (`GlobalClockActor`) jumps directly to its class definition (line 5).
@@ -1328,6 +1338,7 @@ fun startSingleton(system: ActorSystem) {
         .iter()
         .find(|i| i.parent.as_deref() == Some(&skey) && i.label == "globalClockProxy")
         .expect("linked proxy node");
+    assert_eq!(proxy_item.icon.as_deref(), Some("external-link"));
     plugin.handle("actors", ViewEvent::Activate(proxy_item.key.clone()), &host.invocation()).unwrap();
     assert_eq!(host.opened_locations().last().unwrap().0, singleton_path);
     assert_eq!(host.opened_locations().last().unwrap().1, 18);
@@ -1403,6 +1414,7 @@ class AuditActor : AbstractActor() {
         .iter()
         .find(|m| m.tooltip.contains("Publishes `OrderPaid`"))
         .expect("publish gutter");
+    assert_eq!(pub_marker.icon.as_deref(), Some("icons/event_publish.svg"));
     host.answer_next_prompt(Some(&["1"]));
     plugin
         .run_command(
@@ -1424,6 +1436,7 @@ class AuditActor : AbstractActor() {
         .iter()
         .find(|m| m.tooltip.contains("Subscribes `OrderPaid`"))
         .expect("subscribe gutter");
+    assert_eq!(sub_marker.icon.as_deref(), Some("icons/event_subscribe.svg"));
     plugin
         .run_command(
             &sub_marker.command,
@@ -1436,15 +1449,16 @@ class AuditActor : AbstractActor() {
     // 3. Tool Window shows EventStream / EventBus group and expands pub/sub nodes.
     let view = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(items) = view.body else { panic!() };
-    assert!(items.iter().any(|i| i.key == "group:events" && i.label == "EventStream / EventBus"));
+    assert!(items.iter().any(|i| i.key == "group:events" && i.label == "EventStream / EventBus" && i.icon.as_deref() == Some("bell")));
     let ev_item = items.iter().find(|i| i.label == "OrderPaid").unwrap();
+    assert_eq!(ev_item.icon.as_deref(), Some("db-trigger"));
     assert_eq!(ev_item.detail.as_deref(), Some("1 pub · 1 sub"));
     let ev_key = ev_item.key.clone();
     plugin.handle("actors", ViewEvent::Expand(ev_key.clone()), &host.invocation()).unwrap();
     let view2 = plugin.render("actors", None, &host.invocation()).unwrap();
     let Body::Tree(items2) = view2.body else { panic!() };
-    assert!(items2.iter().any(|i| i.parent.as_deref() == Some(&ev_key) && i.label == "Pub: OrderService.java"));
-    assert!(items2.iter().any(|i| i.parent.as_deref() == Some(&ev_key) && i.label == "Sub: AuditActor"));
+    assert!(items2.iter().any(|i| i.parent.as_deref() == Some(&ev_key) && i.label == "Pub: OrderService.java" && i.icon.as_deref() == Some("arrow-right")));
+    assert!(items2.iter().any(|i| i.parent.as_deref() == Some(&ev_key) && i.label == "Sub: AuditActor" && i.icon.as_deref() == Some("arrow-left")));
 }
 
 #[test]
@@ -1557,7 +1571,7 @@ fun bootRouters(system: ActorSystem) {
         Some("1 Actors · 0 Persistent · 0 ShardRegions · 3 Routers")
     );
     let Body::Tree(items) = view.body else { panic!() };
-    assert!(items.iter().any(|i| i.key == "group:routers" && i.label == "Routers"));
+    assert!(items.iter().any(|i| i.key == "group:routers" && i.label == "Routers" && i.icon.as_deref() == Some("toolwindow-ports")));
     assert!(items.iter().any(|i| i.label == "cfgRouter" && i.detail.as_deref() == Some("FromConfig -> TaskWorker")));
     assert!(items.iter().any(|i| i.label == "hashRouter" && i.detail.as_deref() == Some("ConsistentHashingPool -> TaskWorker")));
     let conf_router = items
@@ -1704,26 +1718,25 @@ fun boot(actorSystem: ActorSystem) {
     assert!(items.iter().any(|i| {
         i.parent.as_deref() == Some("group:sharding")
             && i.label == "WorldActor"
-            && i.icon.as_deref() == Some("module")
+            && i.icon.as_deref() == Some("class")
     }));
     assert!(items.iter().any(|i| {
         i.parent.as_deref() == Some("group:singletons")
             && i.label == "AlliCoordinatorActor"
             && !i.expandable
-            && i.icon.as_deref() == Some("star")
+            && i.icon.as_deref() == Some("class")
     }));
     assert!(items.iter().all(|i| {
         !i.label.contains("SlotEntityType") && !i.label.contains("AlliCoordinatorRef")
     }));
-    assert!(items.iter().any(|i| i.key == "group:standalone" && i.label == "Other Actors"));
+    assert!(items.iter().any(|i| i.key == "group:standalone" && i.label == "Other Actors" && i.icon.as_deref() == Some("list")));
 }
 
 fn apply_utf16_edits(text: &str, edits: &[openidea_plugin::TextEdit]) -> String {
     fn offset_of(text: &str, pos: Position) -> usize {
-        let mut line = 0u32;
         let mut idx = 0usize;
-        for segment in text.split_inclusive('\n') {
-            if line == pos.line {
+        for (line, segment) in text.split_inclusive('\n').enumerate() {
+            if line as u32 == pos.line {
                 let mut col_u16 = 0u32;
                 for (b, ch) in segment.char_indices() {
                     if col_u16 >= pos.character {
@@ -1733,7 +1746,6 @@ fn apply_utf16_edits(text: &str, edits: &[openidea_plugin::TextEdit]) -> String 
                 }
                 return idx + segment.len();
             }
-            line += 1;
             idx += segment.len();
         }
         text.len()
@@ -1851,4 +1863,166 @@ public class QualifiedActor extends AbstractActor {
         text: edited_qual,
     });
     assert!(!rechecked_qual.iter().any(|d| d.code.as_deref() == Some(CODE_SENDER_IN_ASYNC)));
+}
+
+#[test]
+fn overview_prefilters_large_project_via_search_text() {
+    let host = MockHost::install();
+    host.set_project_root(Some("/proj"));
+
+    for i in 0..130 {
+        host.add_file(
+            &format!("/proj/src/main/java/com/acme/PlainDto{i}.java"),
+            &format!("package com.acme;\npublic class PlainDto{i} {{ int id = {i}; }}\n"),
+        );
+    }
+
+    let actor_path = "/proj/src/main/java/com/acme/BillingActor.java";
+    let actor_src = r#"package com.acme;
+
+import org.apache.pekko.actor.AbstractActor;
+
+public class BillingActor extends AbstractActor {
+    @Override
+    public Receive createReceive() {
+        return receiveBuilder().build();
+    }
+}
+"#;
+    host.add_file(actor_path, actor_src);
+
+    let search_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let search_calls_ref = search_calls.clone();
+    host.on_search(move |query, _limit| {
+        assert!(query.regex, "overview prefilter must use regex search");
+        search_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(openidea_plugin::TextSearch {
+            matches: vec![openidea_plugin::TextMatch {
+                location: openidea_plugin::Location {
+                    path: actor_path.into(),
+                    range: Range::new(Position::new(4, 0), Position::new(4, 18)),
+                },
+                line: "public class BillingActor extends AbstractActor {".into(),
+            }],
+            limit_hit: false,
+        })
+    });
+
+    let mut plugin = AkkaPekkoPlugin::default();
+    let view = plugin
+        .render("actors", None, &host.invocation())
+        .expect("render actors view");
+
+    assert_eq!(
+        search_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "large project (>120 files) should prefilter via search_text once"
+    );
+    let Body::Tree(items) = view.body else {
+        panic!("expected tree body");
+    };
+    assert!(
+        items.iter().any(|i| i.label.contains("BillingActor")),
+        "expected BillingActor in overview: {items:?}"
+    );
+    assert_eq!(view.status.as_deref(), Some("1 Actors · 0 Persistent · 0 ShardRegions"));
+}
+
+#[test]
+fn indexing_fast_path_handles_plain_and_oversized_files() {
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    let plain_edges = plugin.index(&IndexDocument {
+        path: "/proj/src/main/java/com/acme/OrderDto.java".into(),
+        text: "package com.acme;\npublic class OrderDto { public static final int V = 1; }\n".into(),
+        symbols: vec![],
+    });
+    assert!(plain_edges.definitions.iter().any(|a| a.key == "class#OrderDto"));
+    assert!(plain_edges.definitions.iter().any(|a| a.key == "class#com.acme.OrderDto"));
+    assert!(plain_edges.references.is_empty());
+
+    let mut huge_text = String::from("package com.acme;\npublic class GeneratedProto {\n");
+    huge_text.push_str(&"// generated line\n".repeat(32_000));
+    huge_text.push_str("}\n");
+    assert!(huge_text.len() > 512 * 1024);
+
+    let huge_edges = plugin.index(&IndexDocument {
+        path: "/proj/src/main/java/com/acme/GeneratedProto.java".into(),
+        text: huge_text,
+        symbols: vec![openidea_plugin::indexing::Symbol {
+            name: "GeneratedProto".into(),
+            kind: "class".into(),
+            container: Some("com.acme".into()),
+            range: Range::new(Position::new(1, 13), Position::new(1, 27)),
+        }],
+    });
+    assert!(huge_edges.definitions.iter().any(|a| a.key == "class#GeneratedProto"));
+    assert!(huge_edges.definitions.iter().any(|a| a.key == "class#com.acme.GeneratedProto"));
+}
+
+#[test]
+fn edit_path_reuses_parse_cache_and_skips_unrelated_files() {
+    let _host = MockHost::install();
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    let plain_doc = Document {
+        path: "/proj/src/main/java/com/acme/OrderDto.java".into(),
+        language: "java".into(),
+        version: 1,
+        text: "package com.acme;\npublic class OrderDto { private String id; }\n".into(),
+    };
+    let plain_feat = FeatureDocument {
+        path: plain_doc.path.clone(),
+        language: plain_doc.language.clone(),
+        version: 1,
+        text: plain_doc.text.clone(),
+    };
+    assert!(plugin.diagnostics(&plain_doc).is_empty());
+    assert!(plugin.gutter_actions(&plain_feat).is_empty());
+    assert!(plugin.code_actions(&plain_doc, Range::new(Position::new(1, 0), Position::new(1, 5))).is_empty());
+    assert!(plugin.completion(&plain_doc, Position::new(1, 10), None).is_empty());
+    assert!(plugin.definition(&plain_doc, Position::new(1, 13)).is_empty());
+    assert_eq!(plugin.parse_cache_count(), 0, "unrelated files must skip parse_source");
+
+    let actor_src = r#"package com.acme;
+import org.apache.pekko.actor.AbstractActor;
+public class CacheActor extends AbstractActor {
+    @Override
+    public Receive createReceive() {
+        return receiveBuilder().build();
+    }
+}
+"#;
+    let actor_doc = Document {
+        path: "/proj/src/main/java/com/acme/CacheActor.java".into(),
+        language: "java".into(),
+        version: 1,
+        text: actor_src.into(),
+    };
+    let actor_feat = FeatureDocument {
+        path: actor_doc.path.clone(),
+        language: actor_doc.language.clone(),
+        version: 1,
+        text: actor_doc.text.clone(),
+    };
+
+    let _ = plugin.diagnostics(&actor_doc);
+    let gutter = plugin.gutter_actions(&actor_feat);
+    assert!(!gutter.is_empty());
+    let _ = plugin.code_actions(&actor_doc, Range::new(Position::new(2, 0), Position::new(2, 10)));
+    let _ = plugin.completion(&actor_doc, Position::new(4, 10), None);
+    let _ = plugin.definition(&actor_doc, Position::new(2, 13));
+    assert_eq!(
+        plugin.parse_cache_count(),
+        1,
+        "five edit-path calls on unchanged document must parse only once"
+    );
+
+    let updated_doc = Document {
+        version: 2,
+        text: format!("{actor_src}\n// edited\n"),
+        ..actor_doc
+    };
+    let _ = plugin.diagnostics(&updated_doc);
+    assert_eq!(plugin.parse_cache_count(), 2, "edited document must invalidate cache entry");
 }

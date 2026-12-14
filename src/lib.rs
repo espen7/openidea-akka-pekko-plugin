@@ -20,7 +20,14 @@ use openidea_plugin::{Error, Invocation, Location, Plugin, Position, Range, regi
 #[derive(Default)]
 pub struct AkkaPekkoPlugin {
     hocon_cache: hocon::HoconCache,
+    parse_cache: parser::ParsedFileCache,
     overview: overview::ActorOverviewState,
+}
+
+impl AkkaPekkoPlugin {
+    pub fn parse_cache_count(&self) -> usize {
+        self.parse_cache.parse_count()
+    }
 }
 
 impl Plugin for AkkaPekkoPlugin {
@@ -41,27 +48,27 @@ impl Plugin for AkkaPekkoPlugin {
 
 impl DiagnosticsProvider for AkkaPekkoPlugin {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
-        diagnostics::analyze_document(doc, &mut self.hocon_cache)
+        diagnostics::analyze_document(doc, &mut self.hocon_cache, &mut self.parse_cache)
     }
 }
 
 impl Providers for AkkaPekkoPlugin {
     fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
-        completion::compute_completions(doc, at, &mut self.hocon_cache)
+        completion::compute_completions(doc, at, &mut self.hocon_cache, &mut self.parse_cache)
     }
 
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
-        code_actions::compute_code_actions(doc, selection)
+        code_actions::compute_code_actions(doc, selection, &mut self.parse_cache)
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        navigation::compute_definitions(doc, at, &mut self.hocon_cache)
+        navigation::compute_definitions(doc, at, &mut self.hocon_cache, &mut self.parse_cache)
     }
 }
 
 impl LanguageFeatures for AkkaPekkoPlugin {
     fn gutter_actions(&mut self, doc: &FeatureDocument) -> Vec<GutterAction> {
-        navigation::compute_gutter_actions(doc)
+        navigation::compute_gutter_actions(doc, &mut self.parse_cache)
     }
 }
 

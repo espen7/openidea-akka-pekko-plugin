@@ -22,6 +22,34 @@ icon = "icons/actor.svg"
 id = "persistent-actor"
 icon = "icons/persistent_actor.svg"
 
+[[contributes.markerIcons]]
+id = "msg-send"
+icon = "icons/msg_send.svg"
+
+[[contributes.markerIcons]]
+id = "msg-handle"
+icon = "icons/msg_handle.svg"
+
+[[contributes.markerIcons]]
+id = "event-publish"
+icon = "icons/event_publish.svg"
+
+[[contributes.markerIcons]]
+id = "event-subscribe"
+icon = "icons/event_subscribe.svg"
+
+[[contributes.markerIcons]]
+id = "state-handler"
+icon = "icons/state_handler.svg"
+
+[[contributes.markerIcons]]
+id = "state-become"
+icon = "icons/state_become.svg"
+
+[[contributes.markerIcons]]
+id = "hocon-ref"
+icon = "icons/hocon_ref.svg"
+
 [[contributes.documentIndexers]]
 extensions = ["java", "kt", "kts", "scala", "conf"]
 

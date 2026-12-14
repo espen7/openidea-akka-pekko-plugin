@@ -2,14 +2,47 @@
 
 use crate::hocon::{CachedHelperRoles, HoconCache, is_hocon_document, parse_hocon};
 use crate::parser::{
-    EventOpKind, HoconRefKind, PropsFactoryDecl, PropsHelperArg, SourceLang, StringConstant,
-    parse_source,
+    EventOpKind, HoconRefKind, ParsedFileCache, PropsFactoryDecl, PropsHelperArg, SourceLang,
+    StringConstant, parse_source,
 };
 use openidea_plugin::language_features::{Document as FeatureDocument, GutterAction};
 use openidea_plugin::providers::Document;
 use openidea_plugin::{
     Error, Invocation, Location, NotificationLevel, PickItem, Position, Project, Range, TextQuery, host,
 };
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+const MAX_NAV_FILE_BYTES: usize = 512 * 1024;
+const MAX_NAV_FILES_SCANNED: usize = 60;
+const NAV_TIME_BUDGET: Duration = Duration::from_millis(3000);
+
+struct NavBudget {
+    started: Instant,
+    files_left: usize,
+}
+
+impl NavBudget {
+    fn new(max_files: usize) -> Self {
+        Self {
+            started: Instant::now(),
+            files_left: max_files,
+        }
+    }
+
+    fn take_file(&mut self) -> bool {
+        if self.files_left == 0 || self.started.elapsed() >= NAV_TIME_BUDGET {
+            return false;
+        }
+        self.files_left -= 1;
+        true
+    }
+}
+
+fn read_source_bounded(project: &Project, path: &str) -> Option<String> {
+    let text = project.read_file(path).ok()?;
+    (text.len() <= MAX_NAV_FILE_BYTES).then_some(text)
+}
 
 pub const CMD_SHOW_SPAWN_SITES: &str = "show-spawn-sites";
 pub const CMD_SHOW_HOCON_USAGES: &str = "show-hocon-usages";
@@ -24,7 +57,10 @@ pub struct SpawnSite {
     pub preview: String,
 }
 
-pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
+pub fn compute_gutter_actions(
+    doc: &FeatureDocument,
+    parse_cache: &mut ParsedFileCache,
+) -> Vec<GutterAction> {
     if is_hocon_document(&doc.path, &doc.language) {
         return compute_hocon_gutter_actions(doc);
     }
@@ -33,7 +69,9 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
     else {
         return Vec::new();
     };
-    let parsed = parse_source(&doc.text, lang);
+    let Some(parsed) = parse_cache.get_or_parse_if_relevant(&doc.path, &doc.text, lang) else {
+        return Vec::new();
+    };
     let mut actions: Vec<GutterAction> = parsed
         .actors
         .iter()
@@ -58,7 +96,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
             .map_or("", |a| a.name.as_str());
         actions.push(GutterAction {
             line: st.name_range.start.line,
-            icon: Some("implemented".to_owned()),
+            icon: Some("icons/state_handler.svg".to_owned()),
             tooltip: format!("Actor state `{}` — Click to find become() callers", st.name),
             command: CMD_SHOW_BEHAVIOR_TRANSITIONS.to_owned(),
             argument: Some(format!(
@@ -76,7 +114,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 .map_or("", |a| a.name.as_str());
             actions.push(GutterAction {
                 line: tr.line,
-                icon: Some("navigate".to_owned()),
+                icon: Some("icons/state_become.svg".to_owned()),
                 tooltip: format!("Transition `become({target})` — Click to jump to state handler"),
                 command: CMD_SHOW_BEHAVIOR_TRANSITIONS.to_owned(),
                 argument: Some(format!(
@@ -95,7 +133,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         {
             actions.push(GutterAction {
                 line: handler.line,
-                icon: Some("vcs-incoming".to_owned()),
+                icon: Some("icons/msg_handle.svg".to_owned()),
                 tooltip: format!(
                     "Handles `{}` — Click to find tell/ask send sites",
                     handler.message_type
@@ -114,7 +152,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         {
             actions.push(GutterAction {
                 line: send.line,
-                icon: Some("vcs-outgoing".to_owned()),
+                icon: Some("icons/msg_send.svg".to_owned()),
                 tooltip: format!(
                     "Sends `{}` — Click to find Actor handlers",
                     send.message_type
@@ -136,7 +174,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 }) {
                     actions.push(GutterAction {
                         line: op.line,
-                        icon: Some("vcs-outgoing".to_owned()),
+                        icon: Some("icons/event_publish.svg".to_owned()),
                         tooltip: format!(
                             "Publishes `{}` ({}) — Click to find subscribers & handlers",
                             op.event_type, op.bus_kind
@@ -154,7 +192,7 @@ pub fn compute_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
                 }) {
                     actions.push(GutterAction {
                         line: op.line,
-                        icon: Some("vcs-incoming".to_owned()),
+                        icon: Some("icons/event_subscribe.svg".to_owned()),
                         tooltip: format!(
                             "Subscribes `{}` ({}) — Click to find publish sites",
                             op.event_type, op.bus_kind
@@ -179,7 +217,7 @@ fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         if entry.looks_like_dispatcher {
             actions.push(GutterAction {
                 line: entry.key_range.start.line,
-                icon: Some("navigate".to_owned()),
+                icon: Some("icons/hocon_ref.svg".to_owned()),
                 tooltip: format!("Dispatcher `{}` — Click to find code usages", entry.leaf_key),
                 command: CMD_SHOW_HOCON_USAGES.to_owned(),
                 argument: Some(format!(
@@ -190,7 +228,7 @@ fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
         } else if entry.looks_like_mailbox {
             actions.push(GutterAction {
                 line: entry.key_range.start.line,
-                icon: Some("navigate".to_owned()),
+                icon: Some("icons/hocon_ref.svg".to_owned()),
                 tooltip: format!("Mailbox `{}` — Click to find code usages", entry.leaf_key),
                 command: CMD_SHOW_HOCON_USAGES.to_owned(),
                 argument: Some(format!(
@@ -204,7 +242,7 @@ fn compute_hocon_gutter_actions(doc: &FeatureDocument) -> Vec<GutterAction> {
     for cref in &parsed.class_refs {
         actions.push(GutterAction {
             line: cref.range.start.line,
-            icon: Some("navigate".to_owned()),
+            icon: Some("icons/hocon_ref.svg".to_owned()),
             tooltip: format!("Click to find references to `{}`", cref.simple_name),
             command: CMD_SHOW_HOCON_USAGES.to_owned(),
             argument: Some(format!(
@@ -221,6 +259,7 @@ pub fn compute_definitions(
     doc: &Document,
     at: Position,
     hocon_cache: &mut HoconCache,
+    parse_cache: &mut ParsedFileCache,
 ) -> Vec<Location> {
     if is_hocon_document(&doc.path, &doc.language) {
         return compute_hocon_definitions(doc, at, hocon_cache);
@@ -230,7 +269,9 @@ pub fn compute_definitions(
     else {
         return Vec::new();
     };
-    let parsed = parse_source(&doc.text, lang);
+    let Some(parsed) = parse_cache.get_or_parse_if_relevant(&doc.path, &doc.text, lang) else {
+        return Vec::new();
+    };
 
     // 1. Code -> HOCON key navigation (`withDispatcher`, `withMailbox`, custom `props(...)` helpers).
     if let Some(href) = parsed.hocon_refs.iter().find(|r| contains_pos(r.range, at))
@@ -733,8 +774,12 @@ pub fn find_message_send_sites(project: &Project, msg_type: &str) -> Result<Vec<
     }
 
     let mut sites = Vec::new();
+    let mut budget = NavBudget::new(MAX_NAV_FILES_SCANNED);
     for path in seen_files {
-        let Ok(text) = project.read_file(&path) else {
+        if !budget.take_file() {
+            break;
+        }
+        let Some(text) = read_source_bounded(project, &path) else {
             continue;
         };
         if !(text.contains("tell")
@@ -807,8 +852,12 @@ pub fn find_message_handler_sites(project: &Project, msg_type: &str) -> Result<V
     }
 
     let mut sites = Vec::new();
+    let mut budget = NavBudget::new(MAX_NAV_FILES_SCANNED);
     for path in seen_files {
-        let Ok(text) = project.read_file(&path) else {
+        if !budget.take_file() {
+            break;
+        }
+        let Some(text) = read_source_bounded(project, &path) else {
             continue;
         };
         let Some(lang) = SourceLang::from_path(&path) else {
@@ -1205,8 +1254,12 @@ pub fn find_spawn_sites(project: &Project, actor_name: &str) -> Result<Vec<Spawn
     }
 
     let mut sites = Vec::new();
+    let mut budget = NavBudget::new(MAX_NAV_FILES_SCANNED);
     for file_path in seen_files {
-        let Ok(text) = project.read_file(&file_path) else {
+        if !budget.take_file() {
+            break;
+        }
+        let Some(text) = read_source_bounded(project, &file_path) else {
             continue;
         };
         let Some(lang) = SourceLang::from_path(&file_path) else {
@@ -1278,11 +1331,12 @@ fn find_factory_definitions(project: &Project, actor_name: &str, method_name: &s
 
 fn find_type_definitions(project: &Project, type_name: &str, actors_only: bool) -> Vec<Location> {
     let mut candidate_paths = Vec::new();
+    let mut seen_candidates = HashSet::new();
     if let Ok(symbols) = project.symbols(type_name, 50) {
         for sym in symbols {
             if sym.name == type_name
                 && is_type_symbol_kind(&sym.kind)
-                && !candidate_paths.contains(&sym.location.path)
+                && seen_candidates.insert(sym.location.path.clone())
             {
                 candidate_paths.push(sym.location.path);
             }
@@ -1304,7 +1358,7 @@ fn find_type_definitions(project: &Project, type_name: &str, actors_only: bool) 
         };
         if let Ok(search) = project.search_text(&query, 50) {
             for m in search.matches {
-                if !candidate_paths.contains(&m.location.path) {
+                if seen_candidates.insert(m.location.path.clone()) {
                     candidate_paths.push(m.location.path);
                 }
             }
@@ -1312,8 +1366,12 @@ fn find_type_definitions(project: &Project, type_name: &str, actors_only: bool) 
     }
 
     let mut out = Vec::new();
+    let mut budget = NavBudget::new(25);
     for path in candidate_paths {
-        let Ok(text) = project.read_file(&path) else {
+        if !budget.take_file() {
+            break;
+        }
+        let Some(text) = read_source_bounded(project, &path) else {
             continue;
         };
         let Some(lang) = SourceLang::from_path(&path) else {

@@ -2,7 +2,7 @@
 
 use crate::hocon::{HoconCache, is_hocon_document, parse_hocon};
 use crate::navigation::{project_of, resolve_helper_arg_kind_fast};
-use crate::parser::{HoconRefKind, SourceLang, parse_source};
+use crate::parser::{HoconRefKind, ParsedFileCache, SourceLang};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document};
 use openidea_plugin::{Position, Range};
 
@@ -10,6 +10,7 @@ pub fn compute_completions(
     doc: &Document,
     at: Position,
     hocon_cache: &mut HoconCache,
+    parse_cache: &mut ParsedFileCache,
 ) -> Vec<CompletionItem> {
     if is_hocon_document(&doc.path, &doc.language) {
         return complete_in_hocon(doc, at, hocon_cache);
@@ -19,7 +20,9 @@ pub fn compute_completions(
     else {
         return Vec::new();
     };
-    let parsed = parse_source(&doc.text, lang);
+    let Some(parsed) = parse_cache.get_or_parse_if_relevant(&doc.path, &doc.text, lang) else {
+        return Vec::new();
+    };
 
     let direct = parsed
         .hocon_refs
