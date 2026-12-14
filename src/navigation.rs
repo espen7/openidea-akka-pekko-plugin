@@ -660,7 +660,7 @@ pub fn run_show_actor_ref_usages(ctx: &Invocation, arg: Option<&str>) -> Result<
         && let Some(lang) = SourceLang::from_path(&source_path)
     {
         let (actor_names, local_assigns) =
-            find_actor_ref_targets_in_file(&src_text, lang, &field_name, anchor_line);
+            find_actor_ref_targets_in_file(&src_text, lang, &owner_name, &field_name, anchor_line);
         for actor_name in actor_names {
             for loc in find_type_definitions(&project, &actor_name, true) {
                 if !sites
@@ -722,7 +722,7 @@ pub fn run_show_actor_ref_usages(ctx: &Invocation, arg: Option<&str>) -> Result<
                     || trimmed.contains(&format!("{field_name}="));
                 if is_assign
                     && !trimmed.contains(&format!("{field_name} =="))
-                    && matches_owner_usage(trimmed, &owner_name, &field_name)
+                    && matches_cross_file_owner_assign(trimmed, &owner_name, &field_name)
                     && !sites
                         .iter()
                         .any(|s| s.path == m.location.path && s.range.start.line == m.location.range.start.line)
@@ -1618,6 +1618,7 @@ fn is_hocon_usage_line(line: &str, needle: &str, full_key: Option<&str>) -> bool
 fn find_actor_ref_targets_in_file(
     text: &str,
     lang: SourceLang,
+    owner_name: &str,
     field_name: &str,
     decl_line: u32,
 ) -> (Vec<String>, Vec<(Range, String)>) {
@@ -1628,22 +1629,192 @@ fn find_actor_ref_targets_in_file(
 
     let mut actor_names = Vec::new();
     let mut assign_sites = Vec::new();
+    let mut type_stack: Vec<(String, usize)> = Vec::new();
+    let mut var_types: Vec<(String, String, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut pending_scope: Option<(usize, String)> = None;
 
     for i in 0..tokens.len() {
         let tok = tokens[i];
-        if !tok.is_ident() || tok.clean_ident() != field_name {
+        match tok.text {
+            "(" => {
+                paren_depth += 1;
+                continue;
+            }
+            ")" => {
+                paren_depth = paren_depth.saturating_sub(1);
+                continue;
+            }
+            "{" => {
+                brace_depth += 1;
+                if let Some((open_idx, scope_name)) = pending_scope.as_ref()
+                    && *open_idx == i
+                {
+                    type_stack.push((scope_name.clone(), brace_depth));
+                    pending_scope = None;
+                }
+                continue;
+            }
+            "}" => {
+                brace_depth = brace_depth.saturating_sub(1);
+                while type_stack.last().is_some_and(|(_, d)| *d > brace_depth) {
+                    type_stack.pop();
+                }
+                while var_types.last().is_some_and(|(_, _, d)| *d > brace_depth) {
+                    var_types.pop();
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        // Track entering class/object/interface/trait bodies at paren_depth == 0.
+        if paren_depth == 0
+            && tok.is_ident()
+            && matches!(tok.text, "class" | "object" | "interface" | "trait")
+            && !tokens
+                .get(i.wrapping_sub(1))
+                .is_some_and(|p| matches!(p.text, "." | ":"))
+        {
+            let is_companion = lang == SourceLang::Kotlin
+                && tok.text == "object"
+                && tokens
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(|p| p.is_ident() && p.text == "companion");
+            let scope_name = if is_companion {
+                type_stack.last().map(|(n, _)| n.clone()).unwrap_or_default()
+            } else if let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident()) {
+                name_tok.clean_ident().to_owned()
+            } else {
+                String::new()
+            };
+            if !scope_name.is_empty() {
+                let mut scan = if is_companion { i + 1 } else { i + 2 };
+                let mut p_bal = 0usize;
+                let mut a_bal = 0usize;
+                while scan < tokens.len() {
+                    let t = tokens[scan];
+                    match t.text {
+                        "(" | "[" => p_bal += 1,
+                        ")" | "]" => p_bal = p_bal.saturating_sub(1),
+                        "<" if p_bal == 0 => a_bal += 1,
+                        ">" if p_bal == 0 => a_bal = a_bal.saturating_sub(1),
+                        "{" if p_bal == 0 && a_bal == 0 => {
+                            pending_scope = Some((scan, scope_name));
+                            break;
+                        }
+                        ";" | "}" if p_bal == 0 && a_bal == 0 => break,
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+            }
             continue;
         }
 
+        // Record simple local/param/property variable types (`x: Owner`, `val x = Owner(...)`, `Owner x`).
+        if tok.is_ident()
+            && tokens.get(i + 1).map(|t| t.text) == Some(":")
+            && let Some(ty_tok) = tokens.get(i + 2).filter(|t| t.is_ident())
+        {
+            let mut cur = i + 2;
+            while cur + 2 < tokens.len() && tokens[cur + 1].text == "." && tokens[cur + 2].is_ident() {
+                cur += 2;
+            }
+            let _ = ty_tok;
+            let ty = tokens[cur].clean_ident().to_owned();
+            var_types.push((tok.clean_ident().to_owned(), ty, brace_depth));
+        } else if paren_depth == 0
+            && tok.is_ident()
+            && matches!(tok.text, "val" | "var")
+            && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+            && tokens.get(i + 2).map(|t| t.text) == Some("=")
+            && let Some(rhs_tok) = tokens.get(i + 3).filter(|t| t.is_ident())
+            && rhs_tok.clean_ident().chars().next().is_some_and(|c| c.is_uppercase())
+            && tokens.get(i + 4).map(|t| t.text) == Some("(")
+        {
+            var_types.push((
+                name_tok.clean_ident().to_owned(),
+                rhs_tok.clean_ident().to_owned(),
+                brace_depth,
+            ));
+        } else if lang == SourceLang::Java
+            && paren_depth == 0
+            && tok.is_ident()
+            && tok.clean_ident().chars().next().is_some_and(|c| c.is_uppercase())
+            && let Some(name_tok) = tokens.get(i + 1).filter(|t| t.is_ident())
+            && tokens.get(i + 2).is_some_and(|t| matches!(t.text, "=" | ";"))
+        {
+            var_types.push((
+                name_tok.clean_ident().to_owned(),
+                tok.clean_ident().to_owned(),
+                brace_depth,
+            ));
+        }
+
+        if !tok.is_ident() || tok.clean_ident() != field_name || paren_depth != 0 {
+            continue;
+        }
+
+        let current_owner = type_stack.last().map(|(n, _)| n.as_str()).unwrap_or("");
+        let owner_matches = owner_name.is_empty() || current_owner == owner_name;
+
         let (assign_start_tok, eq_idx, is_decl_init) = if tokens.get(i + 1).map(|t| t.text) == Some("=") {
             if i >= 2 && tokens[i - 1].text == "." && tokens[i - 2].text == "this" {
+                if !owner_matches {
+                    continue;
+                }
                 (i - 2, i + 1, false)
+            } else if i >= 4
+                && tokens[i - 1].text == "."
+                && tokens[i - 2].is_ident()
+                && tokens[i - 3].text == "@"
+                && tokens[i - 4].text == "this"
+            {
+                if !owner_name.is_empty() && tokens[i - 2].clean_ident() != owner_name {
+                    continue;
+                }
+                (i - 4, i + 1, false)
+            } else if i >= 2 && tokens[i - 1].text == "." && tokens[i - 2].is_ident() {
+                let recv = tokens[i - 2].clean_ident();
+                let at_stmt_start = i == 2
+                    || matches!(tokens[i - 3].text, ";" | "{" | "}")
+                    || text[tokens[i - 3].end..tokens[i - 2].start].contains('\n');
+                if !at_stmt_start {
+                    continue;
+                }
+                let known_ty = var_types
+                    .iter()
+                    .rev()
+                    .find(|(n, _, _)| n == recv)
+                    .map(|(_, ty, _)| ty.as_str());
+                let recv_matches = if !owner_name.is_empty() {
+                    known_ty.map_or_else(
+                        || recv == owner_name || recv.to_ascii_lowercase().contains(&owner_name.to_ascii_lowercase()),
+                        |ty| ty == owner_name,
+                    )
+                } else {
+                    true
+                };
+                if !recv_matches {
+                    continue;
+                }
+                (i - 2, i + 1, false)
+            } else if i > 0 && tokens[i - 1].text == "." {
+                continue;
             } else if i == 0
                 || matches!(tokens[i - 1].text, ";" | "{" | "}")
                 || text[tokens[i - 1].end..tok.start].contains('\n')
             {
+                if !owner_matches {
+                    continue;
+                }
                 (i, i + 1, false)
             } else if matches!(tokens[i - 1].text, "val" | "var" | "ActorRef" | "ActorSelection") {
+                if !owner_matches {
+                    continue;
+                }
                 (i, i + 1, true)
             } else {
                 continue;
@@ -1652,6 +1823,9 @@ fn find_actor_ref_targets_in_file(
             && matches!(tokens[i - 1].text, "val" | "var")
             && tokens.get(i + 1).map(|t| t.text) == Some(":")
         {
+            if !owner_matches {
+                continue;
+            }
             let mut k = i + 2;
             while k < tokens.len()
                 && !matches!(tokens[k].text, "=" | ";" | "{" | "}")
@@ -1737,26 +1911,23 @@ fn is_other_actor_ref_decl_line(trimmed: &str, field_name: &str) -> bool {
         || trimmed.contains(&format!("ActorSelection {field_name}"))
 }
 
-fn matches_owner_usage(trimmed: &str, owner_name: &str, field_name: &str) -> bool {
+fn matches_cross_file_owner_assign(trimmed: &str, owner_name: &str, field_name: &str) -> bool {
     if owner_name.is_empty() {
         return true;
     }
     let owner_lower = owner_name.to_ascii_lowercase();
     let needle = format!(".{field_name}");
-    if let Some(pos) = trimmed.find(&needle) {
-        let before = trimmed[..pos].trim_end();
-        let recv: String = before
-            .chars()
-            .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if !recv.is_empty() {
-            let recv_lower = recv.to_ascii_lowercase();
-            return recv == "this" || recv_lower.contains(&owner_lower);
-        }
-    }
-    true
+    let Some(pos) = trimmed.find(&needle) else {
+        return false;
+    };
+    let before = trimmed[..pos].trim_end();
+    let recv: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    !recv.is_empty() && recv != "this" && recv.to_ascii_lowercase().contains(&owner_lower)
 }

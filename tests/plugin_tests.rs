@@ -2444,3 +2444,120 @@ class ChannelActor(private val comPekko4Gate: ComPekko4Gate) {
             .is_err()
     );
 }
+
+#[test]
+fn actor_ref_gutter_scopes_assignments_to_declaring_owner_and_receiver() {
+    let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+    host.set_project_root(Some("/proj"));
+
+    let multi_path = "/proj/src/main/kotlin/TwoWorkers.kt";
+    let multi_src = r#"package com.acme
+import org.apache.pekko.actor.ActorRef
+import org.apache.pekko.actor.ActorSystem
+
+class FirstWorker {
+    lateinit var ref: ActorRef
+
+    fun assignSecond(second: SecondWorker, target: ActorRef) {
+        second.ref = target
+    }
+}
+
+class SecondWorker {
+    lateinit var ref: ActorRef
+
+    fun init(target: ActorRef) {
+        ref = target
+    }
+}
+
+class BothAssignedFirst {
+    lateinit var ref: ActorRef
+    fun init(a: ActorRef) {
+        ref = a
+    }
+}
+
+class BothAssignedSecond {
+    lateinit var ref: ActorRef
+    fun init(b: ActorRef) {
+        ref = b
+    }
+}
+"#;
+    host.add_file(multi_path, multi_src);
+    let mut plugin = AkkaPekkoPlugin::default();
+
+    let markers = plugin.gutter_actions(&FeatureDocument {
+        path: multi_path.into(),
+        language: "kotlin".into(),
+        version: 1,
+        text: multi_src.into(),
+    });
+    let ref_markers: Vec<_> = markers
+        .iter()
+        .filter(|m| m.command == openidea_akka_pekko_plugin::navigation::CMD_SHOW_ACTOR_REF_USAGES)
+        .collect();
+    assert_eq!(ref_markers.len(), 4);
+
+    let first_marker = ref_markers
+        .iter()
+        .find(|m| m.line == 5)
+        .expect("FirstWorker.ref marker");
+    let second_marker = ref_markers
+        .iter()
+        .find(|m| m.line == 13)
+        .expect("SecondWorker.ref marker");
+    let both_first_marker = ref_markers
+        .iter()
+        .find(|m| m.line == 21)
+        .expect("BothAssignedFirst.ref marker");
+
+    // 1. Clicking FirstWorker.ref must NOT jump to SecondWorker's `ref = target` or `second.ref = target`.
+    host.open_editor(multi_path, "kotlin", multi_src, &[]);
+    plugin
+        .run_command(
+            &first_marker.command,
+            &host.invocation(),
+            first_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert!(host.invocation().editor().unwrap().selections().unwrap().is_empty());
+    assert!(
+        host.notifications()
+            .iter()
+            .any(|n| n.body.contains("No assignment or Actor class found for `ref`"))
+    );
+
+    // 2. Clicking SecondWorker.ref offers both `second.ref = target` (line 8, typed as SecondWorker)
+    //    and `ref = target` (line 16, inside SecondWorker), and excludes FirstWorker.
+    for (idx, expected_line) in [("0", 8u32), ("1", 16u32)] {
+        host.open_editor(multi_path, "kotlin", multi_src, &[]);
+        host.answer_next_prompt(Some(&[idx]));
+        plugin
+            .run_command(
+                &second_marker.command,
+                &host.invocation(),
+                second_marker.argument.as_deref(),
+            )
+            .unwrap();
+        assert_eq!(
+            host.invocation().editor().unwrap().selections().unwrap()[0].start.line,
+            expected_line
+        );
+    }
+
+    // 3. When both BothAssignedFirst and BothAssignedSecond assign `ref`, BothAssignedFirst.ref jumps directly
+    //    to line 23 without opening a picker containing BothAssignedSecond's assignment.
+    let picks_before = host.pick_at_calls().len();
+    host.open_editor(multi_path, "kotlin", multi_src, &[]);
+    plugin
+        .run_command(
+            &both_first_marker.command,
+            &host.invocation(),
+            both_first_marker.argument.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(host.invocation().editor().unwrap().selections().unwrap()[0].start.line, 23);
+    assert_eq!(host.pick_at_calls().len(), picks_before);
+}
